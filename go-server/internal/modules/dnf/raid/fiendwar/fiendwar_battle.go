@@ -143,6 +143,63 @@ func (b *FiendWarBattle) Clone() *FiendWarBattle {
 	return &c
 }
 
+// SameProjection reports whether both battles expose the same client-visible
+// board and battle lifecycle state. The internal pending event queue is a
+// transient Apply worklist and does not belong to the projection.
+func (b *FiendWarBattle) SameProjection(other *FiendWarBattle) bool {
+	if b == nil || other == nil {
+		return b == other
+	}
+	if b.Config != other.Config ||
+		!maps.Equal(b.Symbols, other.Symbols) ||
+		!maps.Equal(b.DungeonStates, other.DungeonStates) ||
+		!maps.Equal(b.GroupAreas, other.GroupAreas) ||
+		!maps.Equal(b.MemberAreas, other.MemberAreas) ||
+		!maps.Equal(b.ImprisonCounts, other.ImprisonCounts) ||
+		!maps.Equal(b.Retreats, other.Retreats) ||
+		!maps.Equal(b.FixtureMazes, other.FixtureMazes) ||
+		b.MerchantArea != other.MerchantArea ||
+		b.MerchantKind != other.MerchantKind ||
+		b.MerchantDuration != other.MerchantDuration ||
+		!b.MerchantExpiresAt.Equal(other.MerchantExpiresAt) ||
+		b.NextUnitID != other.NextUnitID ||
+		b.Complete != other.Complete ||
+		b.Failed != other.Failed ||
+		b.BossWindowDone != other.BossWindowDone {
+		return false
+	}
+	if len(b.Areas) != len(other.Areas) {
+		return false
+	}
+	for id, area := range b.Areas {
+		peer, ok := other.Areas[id]
+		if !ok || area.Enemy != peer.Enemy || area.Monster != peer.Monster ||
+			area.Group != peer.Group || area.Warning != peer.Warning ||
+			!area.Deadline.Equal(peer.Deadline) {
+			return false
+		}
+	}
+	if len(b.Timers) != len(other.Timers) {
+		return false
+	}
+	for key, timer := range b.Timers {
+		peer, ok := other.Timers[key]
+		if !ok || !timer.StartedAt.Equal(peer.StartedAt) || !timer.Deadline.Equal(peer.Deadline) {
+			return false
+		}
+	}
+	if len(b.RecoveryUntil) != len(other.RecoveryUntil) {
+		return false
+	}
+	for id, until := range b.RecoveryUntil {
+		peer, ok := other.RecoveryUntil[id]
+		if !ok || !until.Equal(peer) {
+			return false
+		}
+	}
+	return true
+}
+
 func (b *FiendWarBattle) Value(name string) int      { return b.Symbols[b.Config.Symbols[name]] }
 func (b *FiendWarBattle) set(name string, value int) { b.setSymbol(b.Config.Symbols[name], value) }
 func (b *FiendWarBattle) setSymbol(id uint32, value int) {
@@ -633,6 +690,26 @@ func (b *FiendWarBattle) Abandon(dungeon int, now time.Time) error {
 	return nil
 }
 
+// TickDue mirrors the three sources of timed work in Tick. The clock can
+// avoid copying the battle for rollback when there is no work to execute.
+func (b *FiendWarBattle) TickDue(now time.Time) bool {
+	if b.MerchantArea != 0 && !b.MerchantExpiresAt.IsZero() && !now.Before(b.MerchantExpiresAt) {
+		return true
+	}
+	for id := range b.Config.Areas {
+		area := b.Areas[id]
+		if area.Group != 0 && !area.Deadline.IsZero() && !now.Before(area.Deadline) {
+			return true
+		}
+	}
+	for _, timer := range b.Timers {
+		if !now.Before(timer.Deadline) {
+			return true
+		}
+	}
+	return false
+}
+
 func (b *FiendWarBattle) Tick(now time.Time) error {
 	if b.MerchantArea != 0 && !b.MerchantExpiresAt.IsZero() && !now.Before(b.MerchantExpiresAt) {
 		b.MerchantArea = 0
@@ -783,15 +860,16 @@ func (b *FiendWarBattle) BossReport(dungeon, kind, value int, now time.Time) err
 	state := b.Value(a.Kind + " state")
 	switch kind {
 	case 0:
-		// HUD心跳在入场/机制/等待时仍可刷新战况表，但只有共享破防窗口内、
-		// 本侧尚未报尾时才能降低权威HP。10是本侧已通关，不再接收心跳。
+		// The attribute game's local actor has its own HP. Only the shared
+		// body window owns total HP; the board must project that same total,
+		// including while a side waits or has already ended its window.
 		if state < 1 || state > 9 || value < 0 || value > 100 {
 			return fmt.Errorf("invalid fiendwar boss HP")
 		}
 		if b.BossDamageWindowOpen(dungeon) && !b.BossWindowDone[side] && value < b.Value(a.Kind+" hp") {
 			b.set(a.Kind+" hp", value)
 		}
-		b.set(a.Kind+" view hp", value)
+		b.set(a.Kind+" view hp", b.Value(a.Kind+" hp"))
 	case 1:
 		// **只认自己手上那颗**：客户端报的 value 就是它这一侧的 boss state。
 		// 打掉之后那颗球从共享池里永久消失，这一侧再从池子里补一颗；
@@ -813,6 +891,7 @@ func (b *FiendWarBattle) BossReport(dungeon, kind, value int, now time.Time) err
 			return fmt.Errorf("invalid fiendwar boss damage-window report")
 		}
 		b.set(a.Kind+" hp", min(value, b.Value(a.Kind+" hp")))
+		b.set(a.Kind+" view hp", b.Value(a.Kind+" hp"))
 		b.BossWindowDone[side] = true
 		if b.BossWindowDone[0] && b.BossWindowDone[1] {
 			topHP, botHP := b.Value("top boss hp"), b.Value("bot boss hp")

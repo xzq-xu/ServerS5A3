@@ -19,6 +19,11 @@ type currentAntonRewardCard struct {
 	Committed   bool
 	CommittedAt time.Time
 	Manual      bool
+	// RefreshListTypes records the character containers written by the first
+	// successful grant. RefreshRecorded distinguishes that authoritative empty
+	// scope from an older card whose placements must be reconstructed.
+	RefreshListTypes []byte
+	RefreshRecorded  bool
 }
 
 type currentAntonRewardPacket struct {
@@ -128,11 +133,53 @@ func currentAntonResultDelivered(session *gameSession, state runtimeRaidState) b
 	if session == nil || state.Battle == nil {
 		return false
 	}
+	return currentAntonResultDeliveredTarget(session, currentRaidMoviePromptTarget{instanceID: state.Battle.InstanceID, phase: state.Battle.Phase})
+}
+
+func currentAntonResultDeliveredTarget(session *gameSession, target currentRaidMoviePromptTarget) bool {
+	if session == nil {
+		return false
+	}
 	o := &session.raidProjection
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	identity := currentRaidProjectionIdentity{InstanceID: state.Battle.InstanceID, Phase: state.Battle.Phase, CharID: session.selectedCharacterID, Generation: session.characterGeneration}
+	identity := currentRaidProjectionIdentity{InstanceID: target.instanceID, Phase: target.phase, CharID: session.selectedCharacterID, Generation: session.characterGeneration}
 	return !o.failed && o.resultSent && o.resultIdentity == identity
+}
+
+// currentAntonMoviePromptTarget keeps the result/ownership gate used by the
+// reward-card owner while reading the live projection in place. The 659/0 path
+// does not need a mutable raid snapshot, so it must not clone the whole raid.
+func (s *Service) currentAntonMoviePromptTarget(session *gameSession) (currentRaidMoviePromptTarget, error) {
+	if !s.currentRaidAuthenticated(session) {
+		return currentRaidMoviePromptTarget{}, raid.ErrRewardOwnership
+	}
+	s.raidMu.Lock()
+	live, err := s.currentRaidLiveProjectionLocked(session, currentRaidProjectionExpectation{})
+	if err != nil {
+		s.raidMu.Unlock()
+		return currentRaidMoviePromptTarget{}, raid.ErrRewardOwnership
+	}
+	b := live.Battle
+	committed := (!b.Single && b.Phase == 0) || s.currentAntonFinalWeeklyCommittedLocked(*live)
+	target := currentRaidMoviePromptTarget{
+		raidKey:    live.RaidKey,
+		instanceID: b.InstanceID,
+		phase:      b.Phase,
+	}
+	if !committed {
+		s.raidMu.Unlock()
+		return currentRaidMoviePromptTarget{}, raid.ErrRewardOwnership
+	}
+	result, resultErr := prepareCurrentAntonResultProjection(*live, 0)
+	s.raidMu.Unlock()
+	if !currentAntonResultDeliveredTarget(session, target) {
+		return currentRaidMoviePromptTarget{}, raid.ErrRewardOwnership
+	}
+	if resultErr != nil || result.Failed {
+		return currentRaidMoviePromptTarget{}, raid.ErrRewardIneligible
+	}
+	return target, nil
 }
 
 func (s *Service) currentAntonRewardState(session *gameSession) (runtimeRaidState, error) {
@@ -174,12 +221,16 @@ func (s *Service) handleCurrentAntonMovieCompletion(session *gameSession, op uin
 	if handled, err := s.handleCurrentRaidFailureMovieCompletion(session, op, req.Completed); handled {
 		return err
 	}
+	if !req.Completed {
+		target, err := s.currentAntonMoviePromptTarget(session)
+		if err != nil {
+			return s.sendRaidCommandFailure(session, op)
+		}
+		return s.sendCurrentRaidMovieSkipPrompt(session, target, op)
+	}
 	state, err := s.currentAntonRewardState(session)
 	if err != nil {
 		return s.sendRaidCommandFailure(session, op)
-	}
-	if !req.Completed {
-		return s.sendCurrentRaidMovieSkipPrompt(session, state, op)
 	}
 	s.raidMu.Lock()
 	live := s.runtimeRaidByMemberLocked(session.selectedCharacterID)
@@ -259,10 +310,10 @@ func (s *Service) handleCurrentAntonMovieCompletion(session *gameSession, op uin
 	return s.sendCurrentAntonRewardPackets(session, state, packets, true)
 }
 
-// The configured choice flag belongs to the reward pool. NOTI600's last
-// descriptor byte has a different meaning: the current client hides that item
-// and displays the reward-limit notice when it is set. These descriptors are
-// actual granted contents, so keep that byte clear, including special pools.
+// The configured premium choice flag belongs in NOTI600's first descriptor
+// byte: 0202FB56 stores it at ItemReward+44, and 0192B190 selects the premium
+// opening in all three team-raid UIs only when it equals one. The last byte
+// instead hides a limit-capped item (+41); actual granted contents keep it clear.
 func currentAntonPartyDisplayItems(plan currentAntonRewardPlan) []raid.RewardDisplayItem {
 	var items []raid.RewardDisplayItem
 	for _, reward := range plan.Rewards {
@@ -272,7 +323,7 @@ func currentAntonPartyDisplayItems(plan currentAntonRewardPlan) []raid.RewardDis
 				continue
 			}
 		}
-		items = append(items, raid.RewardDisplayItem{ObjectKind: 0, ItemID: reward.Definition.ItemID, Quantity: uint16(reward.Count)})
+		items = append(items, raid.RewardDisplayItem{ObjectKind: plan.Choice.Flags, ItemID: reward.Definition.ItemID, Quantity: uint16(reward.Count)})
 	}
 	return items
 }
@@ -354,6 +405,7 @@ func (s *Service) freezeCurrentAntonPartyCard(session *gameSession, captured run
 	}
 	copy := *card
 	copy.Plan = cloneCurrentAntonRewardPlan(card.Plan)
+	copy.RefreshListTypes = append([]byte(nil), card.RefreshListTypes...)
 	command := raid.RewardCommand{AccountID: b.MemberAccounts[member.CharID], CharacterID: strconv.Itoa(int(member.CharID)), InstanceID: b.InstanceID, Mode: b.Mode, Phase: b.Phase, Kind: 1, Card: card.Card, MinimumClears: minimum, OwnedClears: clears, Fingerprint: card.Plan.Fingerprint, CompletedAt: b.PhaseCompletedAt}
 	return copy, command, nil
 }
@@ -421,6 +473,7 @@ func (s *Service) handleCurrentAntonRewardCard(session *gameSession, op uint16, 
 		if selected != nil && selected.Plan.Fingerprint == command.Fingerprint && selected.Card == command.Card {
 			markCurrentRaidCardCommitted(selected, time.Now(), true)
 			selected.Plan.FateGranted = result.Plan.FateGranted
+			recordCurrentAntonRewardCardRefresh(selected, result)
 			if flow := live.Battle.RewardFlow[command.Phase]; flow != nil {
 				flow.PartyManual = true
 				markCurrentAntonPartyCommittedLocked(flow, time.Now())
@@ -429,6 +482,8 @@ func (s *Service) handleCurrentAntonRewardCard(session *gameSession, op uint16, 
 	}
 	s.raidMu.Unlock()
 	card.Plan.FateGranted = result.Plan.FateGranted
+	markCurrentRaidCardCommitted(&card, time.Now(), true)
+	recordCurrentAntonRewardCardRefresh(&card, result)
 	items := currentAntonPartyDisplayItems(card.Plan)
 	display, err := raid.BuildRewardListBody(1, []raid.RewardDisplayCard{{CharacterID: session.selectedCharacterID, CardType: card.Card, Items: items}})
 	if err != nil {
@@ -438,19 +493,12 @@ func (s *Service) handleCurrentAntonRewardCard(session *gameSession, op uint16, 
 		return err
 	}
 	// Refresh from persisted assets, also on a replay after a prior lost write.
-	if err := s.sendSelectedCurrentContainerListsRefresh(session, "raid_party_card_after_commit"); err != nil {
+	// The personal commit receipt prevents the following flow projection from
+	// reloading the same containers again.
+	if err := s.refreshCurrentAntonManualRewardEffects(session, state, card, "raid_party_card_after_commit"); err != nil {
 		return err
 	}
-	if result.LedgerChanged || result.Replayed && currentAntonPlanContainsFate(card.Plan) {
-		if err := s.refreshCurrentFateSnapshot(session); err != nil {
-			return err
-		}
-	}
-	if !currentRaidRewardVouchers(card.Plan).IsZero() {
-		if err := s.sendCurrentAccountWallet(session); err != nil {
-			return err
-		}
-	}
+	s.notifyCurrentRaidRewardMailbox(session.selectedCharacterID, result.MailboxChanged)
 	// The periodic flow projects current-squad reveals to viewers whose movie
 	// is finished. Their completion predicate remains tied to their own row.
 	s.logGameEvent(session, "game-raid-party-card-committed", "raid_key", state.RaidKey, "phase", command.Phase, "card", card.Card, "replayed", result.Replayed, "at", time.Now().Unix())

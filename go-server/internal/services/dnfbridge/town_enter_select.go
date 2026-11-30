@@ -137,6 +137,7 @@ func (s *Service) currentTownEnterSelectReady(session *gameSession) (bool, strin
 	session.townMu.Lock()
 	readyCharacterID := session.townSceneReadyCharacterID
 	positionSnapshot := session.townPositionSnapshot
+	completedReturnUnsettled := currentCompletedTownReturnPendingSettlementLocked(session)
 	session.townMu.Unlock()
 	if readyCharacterID == 0 || readyCharacterID != session.selectedCharacterID {
 		return false, "town_scene_player_state_not_finalized"
@@ -149,6 +150,9 @@ func (s *Service) currentTownEnterSelectReady(session *gameSession) (bool, strin
 	session.dungeon.mu.Unlock()
 	if hasDungeonRuntime {
 		return false, "active_dungeon_runtime"
+	}
+	if completedReturnUnsettled {
+		return false, currentTownEnterSelectReasonCompletedReturnTailPending
 	}
 	// A retained runtime also fences the selector when its Session has not
 	// been attached yet. Do not classify that boundary as a missing position
@@ -458,6 +462,10 @@ func (s *Service) retireCompletedDungeonForTownAction(session *gameSession, requ
 		(!s.currentCompletedDungeonTownActionReady(session, runtime, requireOpenRaidMap) || (requireOpenRaidMap && runtime.raidEntry != nil && !s.currentRaidDungeonSelectionAllowed(session, uint32(runtime.Dungeon.ID)))) {
 		session.dungeon.mu.Unlock()
 		return false, nil
+	}
+	if err := s.clearCurrentSecretShopLocked(session, runtime); err != nil {
+		session.dungeon.mu.Unlock()
+		return false, err
 	}
 	s.cancelCurrentDungeonDeathReturnLocked(session, runtime, "completed_run_retires_into_other_dungeon_selector")
 	s.cancelCurrentCrystalContractTimerLocked(session, runtime, "completed_run_retires_into_other_dungeon_selector")

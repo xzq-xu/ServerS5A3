@@ -30,6 +30,15 @@ func (s *Service) freezeCurrentDungeonCardRewardStateLocked(
 	if runtime.settlementCardRewardState != nil {
 		return nil
 	}
+	if runtime.lukeRepeat {
+		// Preserve the ordinary result, retry and exit handshake with empty free and paid rows.
+		plan, err := newDungeonCardRewardPlan(dungeonCardPlanIdentity{CharacterID: strconv.Itoa(int(session.selectedCharacterID)), DungeonID: runtime.Dungeon.ID, MazeIndex: runtime.MazeIndex, RunSeed: runtime.Seed}, "luke_daily_repeat", dungeonCardRewardBundle{}, dungeonCardRewardBundle{})
+		if err != nil {
+			return err
+		}
+		runtime.settlementCardRewardState, err = newDungeonCardState(plan)
+		return err
+	}
 	monsterCatalog, err := s.dungeonMonsterCatalog()
 	if err != nil {
 		return err
@@ -90,7 +99,7 @@ func (s *Service) freezeCurrentDungeonCardRewardStateLocked(
 		character := runtime.Character
 		if owner != session.selectedCharacterID {
 			var loadErr error
-			character, loadErr = s.loadDimensionDropCharacter(owner)
+			character, loadErr = s.loadDimensionDropCareerCharacter(owner)
 			if loadErr != nil {
 				return dungeonCardItemReward{}, false, loadErr
 			}
@@ -103,7 +112,12 @@ func (s *Service) freezeCurrentDungeonCardRewardStateLocked(
 	}
 	rng := newCurrentDungeonDropLCG(runtime.Seed)
 	var visit *runtimeDungeonRoomVisit
-	if runtime.Session != nil {
+	if runtime.partyInstance != nil {
+		// Peers share the map seed, while only the drop owner advances the
+		// room stream. Freeze cards from a separate owner-specific stream so
+		// idle followers do not all receive the same free/paid reward pair.
+		rng = newCurrentDungeonDropLCG(runtime.Seed ^ (uint32(session.selectedCharacterID) * 0x9E3779B9) ^ 0x43415244)
+	} else if runtime.Session != nil {
 		if scene, ok := runtime.Session.Scene(); ok {
 			if ownedVisit, visitErr := runtime.currentDungeonRoomVisit(scene); visitErr == nil {
 				visit = ownedVisit
@@ -646,7 +660,7 @@ func (s *Service) deliverCurrentDungeonSelectedCardRewardLocked(
 			return errDungeonCardAssetOwnerUnavailable
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), createWriteTimeout)
-		character, found, err := repositories.Character.Load(ctx, strconv.Itoa(int(session.selectedCharacterID)))
+		character, found, err := dnfrepo.LoadCharacterMirrorStats(ctx, repositories.Character, strconv.Itoa(int(session.selectedCharacterID)), "gold")
 		cancel()
 		if err != nil {
 			return err

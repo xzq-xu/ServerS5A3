@@ -22,6 +22,29 @@ BLACKDIAMOND_FORMAL_FILES = {**FEATURE_CLIENT_FILES,
 FEATURE_CLIENT_VARIANTS = {FEATURE_CLIENT_SHA: FEATURE_CLIENT_FILES,
                            BLACKDIAMOND_FORMAL_SHA: BLACKDIAMOND_FORMAL_FILES}
 
+TAG_BUFF_FORMAL_SHA = '40657c19955dc2f594fc2221ef91044170d86406ba6fd193cdb1839877f28cb0'
+WEDDING_FEMALE_SHA = 'f16d3bf48b6b802378fb066eaab96add8132c6406d7941a6d8d60328e47f6d8b'
+TAG_BUFF_WEDDING_SHA = '58e51fba3258a9499e77caedaea16a6d9f38904054e10edd91564e24894547c4'
+for _identity in (TAG_BUFF_FORMAL_SHA, WEDDING_FEMALE_SHA, TAG_BUFF_WEDDING_SHA):
+    FEATURE_CLIENT_VARIANTS[_identity] = {**BLACKDIAMOND_FORMAL_FILES,
+        'DNF.exe': {'sha256': _identity, 'bytes': BLACKDIAMOND_FORMAL_BYTES}}
+
+ROSCH_CLIENT_SHA = 'a853463e2e6b05b6a0f779a8fa27c0787432331b29c517d331574820d3cf43cf'
+for _identity in (ROSCH_CLIENT_SHA,
+                  'e3e1b2bb2fdf689a82216923d1516505c606cc4ec56cfc81fa1bab527dd52ef8',
+                  'fb2db71ee7cb4956e91891eea9731a2999cbb3694e681801e139239833458927',
+                  '21a9ed0b0c86e8e3a95f7b6c84270025c91219d3df3e9143bdd6629264c9166e',
+):
+    FEATURE_CLIENT_VARIANTS[_identity] = {**BLACKDIAMOND_FORMAL_FILES,
+        'DNF.exe': {'sha256': _identity, 'bytes': 112820224}}
+
+NATIVE_CUMULATIVE_SHA = '19233532acda5b6cea91e70662157a34dac769f6a5755222fe04fbd8cd41019f'
+FEATURE_CLIENT_VARIANTS[NATIVE_CUMULATIVE_SHA] = {
+    **BLACKDIAMOND_FORMAL_FILES,
+    'DNF.exe': {'sha256': NATIVE_CUMULATIVE_SHA, 'bytes': 112828416},
+    'AtlasWorkers101.dll': {'sha256': '83b5bdec6cd3d3e81f951e945a1d8de19abf99d0757d1d3819aceb86d25ea6d9', 'bytes': 168960},
+}
+
 def checked_client_files(pair):
     """Bounded EXE/NPK plus exact reviewed plugin pair; GM assets stay separate."""
     import re
@@ -43,7 +66,7 @@ def checked_client_files(pair):
             any(pins.get(name) != pin for name, pin in required_feature_files.items())):
         raise ValueError('feature client requires exact EXE, both plugin DLLs and native skin pins')
     for name, pin in pins.items():
-        plugin = feature_client and name in ('DpsMeter.dll', 'CombatPower.dll')
+        plugin = feature_client and name in required_feature_files and name.endswith('.dll')
         if name != 'DNF.exe' and not plugin and not re.fullmatch(r'ImagePacks2/[A-Za-z0-9_-][A-Za-z0-9_.-]{0,159}\.NPK', name):
             raise ValueError('only bounded NPK paths and exact reviewed plugin dependencies are allowed')
         if (not isinstance(pin, dict) or set(pin) != {'sha256', 'bytes'} or

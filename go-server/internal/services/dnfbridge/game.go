@@ -41,6 +41,7 @@ type gameSession struct {
 	partyDeaths               partyDungeonDeathQueue     // bounded, separately locked delivery mailbox
 	launcherCharacterID       uint16                     // serial event owner; verified selection only
 	launcherCharacterName     string                     // never updated by peer profile reads
+	launcherLastReasonCode    string                     // guarded by townMu
 	// Only the active Aiken instance may project the private support title's
 	// combat definition. Equipment in durable storage always keeps its neutral ID.
 	aikenSupportTitleActive atomic.Bool
@@ -49,16 +50,20 @@ type gameSession struct {
 	privateFestivalCommittedSerial    uint64                         // protected by Service.mu; survives character switches
 	dungeonPermissionMigrationAccount string                         // 只记本会话已完成归并的账号，不缓存权限值。
 	peerProfileSubscription           currentPeerProfileSubscription // protected by Service.mu
-	accountRank                       gameAccountRankState           // 限流和请求号由会话循环访问。
-	battlePassLast                    time.Time                      // 战令预览限流，仅会话循环访问。
-	playerStats                       gamePlayerStatsState           // 请求/缓存只由会话循环使用，busy跨工作协程。
-	professionChangeMu                sync.Mutex
-	professionChangePending           *currentProfessionChangePending
-	pendingItemExpiryProjection       *currentItemExpiryProjection          // selected-character event loop only
-	fiendWarPendingMove               *currentFiendWarMovePlan              // 由 townMu / 当前会话事件循环保护。
-	fiendWarAdmissionDiagnosticKey    currentFiendWarAdmissionDiagnosticKey // 由 townMu 保护；只保留最近一次 queue 诊断。
-	fiendWarProjection                currentFiendWarProjection
-	pvpClientGameType                 uint32 // 本次客户端选择的匹配类型，原子读取与更新。
+	// CMD1497 reuses the page cursor only for the exact viewer character and
+	// target in this session. The cursor advances after a successful send.
+	peerBuffInspectMu              sync.Mutex
+	peerBuffInspectCursor          peerBuffInspectionCursor
+	accountRank                    gameAccountRankState // 限流和请求号由会话循环访问。
+	battlePassLast                 time.Time            // 战令预览限流，仅会话循环访问。
+	playerStats                    gamePlayerStatsState // 请求/缓存只由会话循环使用，busy跨工作协程。
+	professionChangeMu             sync.Mutex
+	professionChangePending        *currentProfessionChangePending
+	pendingItemExpiryProjection    *currentItemExpiryProjection          // selected-character event loop only
+	fiendWarPendingMove            *currentFiendWarMovePlan              // 由 townMu / 当前会话事件循环保护。
+	fiendWarAdmissionDiagnosticKey currentFiendWarAdmissionDiagnosticKey // 由 townMu 保护；只保留最近一次 queue 诊断。
+	fiendWarProjection             currentFiendWarProjection
+	pvpClientGameType              uint32 // 本次客户端选择的匹配类型，原子读取与更新。
 	// 消耗品召唤源租约（[summon apc]），跨副本运行有效，只由本会话事件循环读写。
 	puppetLease                         *currentDungeonPuppetLease
 	auctionLastSearchOpcode             uint16
@@ -117,6 +122,7 @@ type gameSession struct {
 	// timer can send concurrently with the connection reader, so callers
 	// must not allocate a sequence before acquiring this lock.
 	wireMu                  sync.Mutex
+	channelExitWireClosed   bool                      // wireMu; EXIT ACK is the final write on the old scene connection
 	wireWriteContext        context.Context           // wireMu; active logical write budget
 	wireWritePacket         gameWritePacketDiagnostic // wireMu; immediate upper-frame identity only
 	selectTimingMu          sync.Mutex
@@ -125,6 +131,7 @@ type gameSession struct {
 	transportOnce           sync.Once
 	transportCloseOnce      sync.Once
 	transportFailureOnce    sync.Once
+	gameReadCloseOnce       sync.Once // one bounded terminal summary per game socket
 	transportCtx            context.Context
 	transportCancel         context.CancelFunc
 	dproto                  dproto.Session
@@ -138,6 +145,12 @@ type gameSession struct {
 	imageCommunicationNonce           [32]byte
 	imageCommunicationSceneGeneration uint64
 	dungeonDeathBurst                 *currentDungeonDeathBurst // 同一会话事件内的连续击杀；不跨事件保存。
+	questMaterialInbox                questMaterialInboxState
+	// dungeonUserStateActive records that the in-dungeon user-state notification
+	// has activated the local actor. In-dungeon mode0 refreshes must preserve
+	// tail[5]=1 until the dungeon return gates clear it.
+	dungeonUserStateActive atomic.Bool
+	partyMonsterExperience currentPartyMonsterExperienceQueue
 
 	endpointHandshakeMu                     sync.Mutex
 	currentChannelResidentNoticeSent        bool
@@ -146,7 +159,10 @@ type gameSession struct {
 	events                                  *gameSessionEvents
 	characterGeneration                     uint64
 	raidProjection                          currentRaidProjectionOwner
+	raidProfileView                         currentRaidProfileSendView
 	raidRefresh                             currentRaidRefreshQueue
+	raidTableReturn                         currentRaidTableReturnQueue
+	partyRoomMove                           partyRoomMoveQueue
 	selectedCharacterID                     uint16
 	lukeSelectorProgressCharacterID         uint16
 	questManualClearIdentity                boundGameSessionCharacter
@@ -233,7 +249,6 @@ type gameSession struct {
 	// dungeonPeerActorResent 是"副本内队友 actor 补发"的幂等表（键 = 房间 + 地图 + party）。
 	// 只在 session.dungeonPartyRunMu 下读写，见 dungeon_party_peer_actor_resend.go。
 	dungeonPeerActorResent map[dungeonPeerActorResendKey]bool
-	dungeonPeerRecovery    map[dungeonPeerActorResendKey]*dungeonPeerActorRecovery
 	// vendorInjectEmitted 是"厂商登录相位包注入"的每会话幂等表（键 = 注入表行号）。
 	// 只在 session.wireMu 下读写，见 upper_vendor_inject.go。
 	vendorInjectEmitted                  map[int]bool
@@ -307,6 +322,10 @@ type gameSession struct {
 	selectPreviewActorOwnerChannel       byte
 	selectPreviewActorRemoved            bool
 	preDungeonContextPlayerStateSent     bool
+	weaponSkinDemoLastRequest            time.Time
+	weaponSkinForgeLastRequest           time.Time
+	skinWarehouseSummaryLastRequest      time.Time
+	weaponSkinForgeSelection             weaponSkinForgeSelection
 	snakeDungeonSkillInfo                *currentSnakeDungeonSkillInfo
 	postStartMapPlayerStateSent          bool
 	// 成功写出主背包容器的角色。场景门重置不销毁客户端的全局主背包；
@@ -324,6 +343,7 @@ type gameSession struct {
 	// 见 party_dungeon_loading_barrier.go。
 	pendingPostStartMapMu             sync.Mutex
 	partyLoadingPrepared              *partyLoadingPreparation // own session event loop only
+	partyLoadingSnapshots             atomic.Pointer[partyLoadingSnapshots]
 	pendingPostStartMapPlacement      *pendingPostStartMapPlacement
 	deferredDungeonUserStateObjectKey uint16
 	// finishLoadingMu 保护下面三个 finish-loading 门闩。写点全部在所属会话的
@@ -335,6 +355,7 @@ type gameSession struct {
 	currentFinishLoadingStateSent      bool
 	currentFinishLoadingCompletionSent bool
 	postFinishLoadingPlayerStateSent   bool
+	mailboxSceneAlarmSent              bool // guarded by finishLoadingMu; reset with the scene gates
 	returnTownFinishLoadingAckOnly     bool
 	confirmedDungeonReturnStatePending bool
 	selectorReturnPresence             *currentSelectorReturnPresence // guarded by dungeon.mu
@@ -487,6 +508,10 @@ type gameSession struct {
 	// 见 item_grant_notice.go。
 	itemGrantNoticeArmed      bool
 	itemGrantNoticeContainers []byte
+
+	// pendingGuardianGemAwaitFinishLoading defers only the dungeon-entry
+	// list-3 op14 until room activation and the finish-loading tail complete.
+	pendingGuardianGemAwaitFinishLoading bool
 }
 
 // partySessionState 持有组队投影与待处理邀请的会话状态。
@@ -808,6 +833,9 @@ func (s *gameSession) setFinishLoadingGateState(value bool) {
 		s.finishLoadingRevision++
 	}
 	s.currentFinishLoadingStateSent = value
+	if !value {
+		s.mailboxSceneAlarmSent = false
+	}
 	s.finishLoadingMu.Unlock()
 }
 
@@ -846,6 +874,9 @@ func (s *gameSession) setFinishLoadingGates(gates finishLoadingGates) {
 		s.finishLoadingRevision++
 	}
 	s.currentFinishLoadingStateSent = gates.State
+	if !gates.State {
+		s.mailboxSceneAlarmSent = false
+	}
 	s.currentFinishLoadingCompletionSent = gates.Completion
 	s.postFinishLoadingPlayerStateSent = gates.PostFinish
 	s.finishLoadingMu.Unlock()

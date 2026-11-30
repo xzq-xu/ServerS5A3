@@ -36,6 +36,7 @@ var (
 )
 
 type runtimeDungeonState struct {
+	entryActorRows                           []partyEntryActorRow
 	ekernDiagnostic                          *ekernDiagnosticBudget
 	pendingDeathPreparations                 map[uint32]*pendingDungeonDeathPreparation
 	guildDungeonKills                        *currentGuildDungeonKillPlan
@@ -63,6 +64,7 @@ type runtimeDungeonState struct {
 	storyProcDeaths                          map[uint32]dungeonStoryProcDeathReceipt
 	missionInformerRetirements               map[uint32]dungeonMissionInformerRetirement
 	entryCharacterLevel                      int
+	lastMoveBlockedWarnAt                    time.Time
 	entryPartyCount                          int
 	petGrowthEntryPending                    bool // follower runtime installed before the group commits
 	settlementLuckyStar                      dnfdungeon.LuckyStarResult
@@ -80,6 +82,7 @@ type runtimeDungeonState struct {
 	lukeClosedEnergyReturn                   *currentLukeClosedEnergyReturnOwner
 	antonHatcheryTransfer                    *currentAntonHatcheryTransfer
 	deathStateSent                           bool
+	fiendWarClearLifeProjectionPending       bool
 	riftLoot                                 *currentRiftLootDefinition
 	fatigueRooms                             map[worldmap.RoomCoordinate]bool
 	luckyFatigueRooms                        map[worldmap.RoomCoordinate]int64
@@ -128,12 +131,19 @@ type runtimeDungeonState struct {
 	// （厂商 `DungeonRun.HellPartyRoomInfo.Waves`，在准入那一刻按 `Dungeon.cs:1151-1194`
 	// 装配一次，之后所有投影复用）。只有两个波次开关里至少一个是修复档时才非空；
 	// 两个都 legacy ⇒ 恒为空 ⇒ 逐字节、逐随机序列等于改动前。见 dungeon_hell_party_wave.go。
-	HellPartyWaves          []dungeonHellPartyWave
-	HellPartyDifficulty     byte
-	HellPartyStarted        bool
-	epicShop                *currentEpicShop
-	secretShop              *currentSecretShop
+	HellPartyWaves      []dungeonHellPartyWave
+	HellPartyDifficulty byte
+	HellPartyStarted    bool
+	epicShop            *currentEpicShop
+	secretShop          *currentSecretShop
+	// The NPC roll is frozen as soon as it succeeds; a failed PVF/candidate
+	// build must not consume the run or choose a different merchant.
+	secretShopEncounter *currentSecretShopEncounter
+	// One natural op46 settlement request may retry the frozen shop when the
+	// original completion write failed before 279/280.
+	secretShopRetryPending  bool
 	secretShopChecked       bool
+	secretShopDefaultSent   bool
 	epicShopChecked         bool
 	hellEntryItemsCommitted bool
 	// hellPillarPeerDestroyKey 记录"柱子破坏已经投影给队友"的那个房间
@@ -157,6 +167,9 @@ type runtimeDungeonState struct {
 	bossDieCheckRelatedActorObjectKey    uint16
 	bossDieCheckTargetObjectKey          uint16
 	bossDieCheckResponseSent             bool
+	lukeRepeat                           bool // Frozen per character and dungeon on entry.
+	storyNPCNotificationRoom             *runtimeDungeonRoom
+	storyNPCNotificationCount            int
 	ordinaryFinalRoomClearAccepted       bool
 	tutorialFinalRoomClearPending        bool
 	tutorialFinalRoomClearAccepted       bool
@@ -613,6 +626,11 @@ func (s *Service) prepareDungeonRuntimePlanned(
 	// 扣减失败（持仓不足 / 事务失败）⇒ 明确拒绝入场（错误冒到
 	// `refuseDungeonSelectEntryValidation` 的既有拒绝回包），**绝不静默放行**。
 	// 默认档 / 未声明 `[required item]` 的 DGN ⇒ 一行都不执行、不读背包、不写库。
+	entryTime := s.gameplayNow()
+	lukeRepeat, err := s.lukeRepeatEntry(ctx, character.CharacterID, dungeon, entryTime)
+	if err != nil {
+		return nil, worldmap.DungeonRoomScene{}, err
+	}
 	if !s.options.mapDefinitionCache {
 		if err := s.consumeDungeonEntryItemsWithTournament(ctx, dungeon, session); err != nil {
 			return nil, worldmap.DungeonRoomScene{}, err
@@ -930,7 +948,7 @@ func (s *Service) prepareDungeonRuntimePlanned(
 		LayerChains: make(map[worldmap.RoomCoordinate]*runtimeDungeonLayerChain),
 		StoryStages: append([]worldmap.DungeonStoryStage(nil), storyStages...),
 		Rooms:       make(map[runtimeDungeonRoomKey]*runtimeDungeonRoomVisit),
-		startedAt:   s.gameplayNow(),
+		startedAt:   entryTime, lukeRepeat: lukeRepeat,
 	}
 	// 深渊房间（操作者清单第 ⑤ 条后半、"已完成任务角色开深渊看不到深渊房间/柱子"）：
 	// 厂商 Dungeon.cs:904-1029 FindHellMapRoom 只在**这条 op16 真是深渊派对请求**
@@ -1028,8 +1046,12 @@ func (s *Service) commitDungeonRuntimeWithPetClock(session *gameSession, runtime
 	}
 	session.dungeon.mu.Lock()
 	petClockCommitted := false
+	runtimeCommitted := false
 	defer func() {
 		session.dungeon.mu.Unlock()
+		if runtimeCommitted {
+			setLauncherDiagnosticReasonCode(session, "")
+		}
 		if petClockCommitted {
 			s.flushCurrentPetGrowthClockTransitions(session, "dungeon_runtime_committed")
 		}
@@ -1039,6 +1061,7 @@ func (s *Service) commitDungeonRuntimeWithPetClock(session *gameSession, runtime
 			return err
 		}
 		runtime.petGrowthEntryPending = !startPetClock
+		runtimeCommitted = true
 		if startPetClock {
 			s.queueCurrentPetGrowthDungeonEntryClock(session, runtime)
 			petClockCommitted = true
@@ -1049,6 +1072,9 @@ func (s *Service) commitDungeonRuntimeWithPetClock(session *gameSession, runtime
 		snapshot := session.dungeon.runtime.Session.Snapshot().Run
 		if snapshot.Status == worldmap.DungeonRunActive {
 			return fmt.Errorf("%w: dungeon=%d maze=%d", errDungeonAlreadyActive, snapshot.DungeonID, snapshot.MazeIndex)
+		}
+		if err := s.clearCurrentSecretShopLocked(session, session.dungeon.runtime); err != nil {
+			return err
 		}
 		s.cancelCurrentDungeonDeathReturnLocked(session, session.dungeon.runtime, "new_dungeon_run_replaces_previous_runtime")
 		s.cancelCurrentCrystalContractTimerLocked(session, session.dungeon.runtime, "new_dungeon_run_replaces_previous_runtime")
@@ -1090,6 +1116,7 @@ func (s *Service) commitDungeonRuntimeWithPetClock(session *gameSession, runtime
 		s.adoptPartyDungeonInstance(session, runtime, scene)
 		attachCurrentSemesterPartyMember(session, runtime)
 	}
+	runtimeCommitted = true
 	runtime.petGrowthEntryPending = !startPetClock
 	if startPetClock {
 		s.queueCurrentPetGrowthDungeonEntryClock(session, runtime)
