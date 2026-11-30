@@ -2,7 +2,6 @@ package dnfbridge
 
 import (
 	"context"
-	"errors"
 	"fmt"
 
 	"longheng.io/server/internal/modules/dnf/dnfenum"
@@ -30,14 +29,19 @@ func (s *Service) sendCurrentFinishLoadingCharacterState(session *gameSession, s
 	if session == nil {
 		return nil
 	}
+	if !sessionHasActiveDungeonRuntime(session) {
+		markCurrentCompletedTownReturnSettled(session)
+	}
 	gates := session.finishLoadingGateSnapshot()
 	if err := s.restoreCurrentRaidSessionProjection(session, source+"_raid_session_restore"); err != nil {
 		return s.currentRaidProfileRequestError(session, err)
 	}
 	stateNeeded := !gates.State
 	completionNeeded := !gates.Completion && !currentTownReturnOmitsSceneActivation(session)
-	followupsNeeded := completionNeeded || !gates.PostFinish
+	deferredGuardianRefreshNeeded := session.pendingGuardianGemAwaitFinishLoading
+	followupsNeeded := completionNeeded || !gates.PostFinish || deferredGuardianRefreshNeeded
 	if !stateNeeded && !followupsNeeded {
+		s.resyncMailboxAlarmAfterSceneReady(session, source)
 		s.finishDungeonPartyPeerActorProjection(session, "finish_loading_after_player_state")
 		return s.sendCurrentTagTournamentInitialRoleAfterLoading(session)
 	}
@@ -64,6 +68,10 @@ func (s *Service) sendCurrentFinishLoadingCharacterState(session *gameSession, s
 	if err := s.sendCurrentPostFinishLoadingPlayerState(session, source+"_after_finish_loading_state"); err != nil {
 		return err
 	}
+	s.resyncMailboxAlarmAfterSceneReady(session, source)
+	if err := s.sendDeferredSelectedActorGuardianGemRowRefresh(session, source+"_after_finish_loading_state"); err != nil {
+		return err
+	}
 	if err := s.sendCurrentTagTournamentInitialRoleAfterLoading(session); err != nil {
 		return err
 	}
@@ -84,17 +92,14 @@ func (s *Service) sendCurrentFinishLoadingCharacterState(session *gameSession, s
 	// 互相投影都早于各自的 finish-loading ⇒ 两人互相看不见，要靠重新进出该区域才恢复。
 	// 这里在 finish-loading 之后补发一次，详见 town_copresence_actor_resend.go。
 	s.resendTownCopresencePeerActorsAfterFinishLoading(session, "finish_loading_after_player_state")
-	if err := s.sendCurrentCharacterFriendList(session, "finish_loading_after_player_state"); err != nil {
-		return err
-	}
-	if err := s.sendCurrentAccountFriendLists(session, "finish_loading_after_player_state"); err != nil {
-		return err
-	}
-	s.refreshCurrentAccountFriendPresence(session, "finish_loading_after_player_state")
 	if err := s.sendBuffSwapReapply(session, source+"_after_finish_loading_player_state"); err != nil {
 		return err
 	}
-	return errors.Join(s.queueCurrentWeddingBenefitsReplay(session, source), s.queueCurrentWeddingCeremonyRecovery(session))
+	if currentDungeonSceneActive(session) {
+		s.deferPartyLoadingSocial(session, source)
+		return nil
+	}
+	return s.sendLoadingSocial(session, source)
 }
 
 // sendCurrentFinishLoadingCharacterStateSnapshot writes the class0/op37
@@ -122,6 +127,7 @@ func (s *Service) sendCurrentFinishLoadingCharacterStateSnapshot(session *gameSe
 func (s *Service) prepareCurrentFinishLoadingCharacterStateSnapshot(session *gameSession, source string) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), createWriteTimeout)
 	defer cancel()
+	ctx = s.withPartyLoadingSnapshot(ctx, session)
 	charID, _, character, hasCharacter := s.selectedCharacterForEnter(ctx, session)
 	if charID == 0 || !hasCharacter {
 		s.logGameEvent(session, "game-main-finish-loading-state-deferred",
@@ -262,7 +268,8 @@ func (s *Service) sendCurrentPostFinishLoadingPlayerState(session *gameSession, 
 
 	ctx, cancel := context.WithTimeout(context.Background(), createWriteTimeout)
 	defer cancel()
-	charID, _, character, hasCharacter := s.selectedCharacterForEnter(ctx, session)
+	ctx = s.withPartyLoadingSnapshot(ctx, session)
+	charID, charName, character, hasCharacter := s.selectedCharacterForEnter(ctx, session)
 	if charID == 0 || !hasCharacter {
 		s.logGameEvent(session, "game-main-post-finish-loading-player-state-deferred",
 			"source", source,
@@ -312,7 +319,11 @@ func (s *Service) sendCurrentPostFinishLoadingPlayerState(session *gameSession, 
 		if err := s.sendGameUpperRawClass(session, uint16(dnfenum.CmdPacketNotifyUserState), userStateBody, 0); err != nil {
 			return err
 		}
+		session.dungeonUserStateActive.Store(true)
 		session.deferredDungeonUserStateObjectKey = 0
+	}
+	if err := s.restoreDungeonWeaponSkinDemoAppearance(ctx, session, charID, charName, character, source); err != nil {
+		s.logGameEvent(session, "副本武器外观补发失败", "source", source, "char_id", charID, "error", err)
 	}
 	session.setFinishLoadingGatePostFinish(true)
 	s.logCurrentFiendWarFinishLoadingStage(session, "finish_loading_placement")

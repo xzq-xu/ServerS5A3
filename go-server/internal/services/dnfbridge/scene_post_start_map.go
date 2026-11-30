@@ -438,9 +438,7 @@ func (s *Service) sendCurrentPostStartMapPlayerPlacement(
 	if err := s.sendSelectedWornTitleEnchantRowRefresh(session, source+"_after_dungeon_mode1"); err != nil {
 		return err
 	}
-	if err := s.sendSelectedActorGuardianGemRowRefresh(session, source+"_after_dungeon_mode1"); err != nil {
-		return err
-	}
+	s.deferSelectedActorGuardianGemRowRefreshUntilFinishLoading(session, source+"_after_dungeon_mode1")
 	session.selectedUserInfoRefreshSent = true
 
 	insertBody := s.buildCurrentInsertOverseerBodyForSession(ctx, session, buildCurrentInsertOverseerBody())
@@ -554,7 +552,11 @@ func (s *Service) sendCurrentPostStartMapPlayerPlacement(
 			"user_state", currentDungeonPlayerUserState,
 			"body_source", "working_current_client_trace_op3_after_op120_room_object_manager_commit")
 		activate := func() error {
-			return s.sendGameUpperRawClass(session, uint16(dnfenum.CmdPacketNotifyUserState), userStateBody, 0)
+			if err := s.sendGameUpperRawClass(session, uint16(dnfenum.CmdPacketNotifyUserState), userStateBody, 0); err != nil {
+				return err
+			}
+			session.dungeonUserStateActive.Store(true)
+			return nil
 		}
 		if plan := session.partyLoadingPrepared; plan != nil {
 			plan.activation = append(plan.activation, activate)

@@ -117,6 +117,14 @@ func (s *Service) handleAlignedGameCommand(session *gameSession, cmd byte, typ u
 	}
 	// 当前 EXE：主线券 169 / 按等级券 179 / 一次觉醒券 118，均走 op515。
 	if typ == uint16(dnfenum.CmdPacketUseStackableAction) {
+		if cmd == byte(dnfenum.GameCmdCommand) {
+			if handled, err := s.handleGuildAuraTicketAction(session, body); handled || err != nil {
+				return handled, err
+			}
+			if handled, err := s.handleCurrentNPCFavorItem(session, body); handled || err != nil {
+				return handled, err
+			}
+		}
 		if handled, err := s.handleCurrentPermanentWeapon(session, body); handled || err != nil {
 			return handled, err
 		}
@@ -1027,7 +1035,9 @@ func (s *Service) sendAlignedUpperResponses(session *gameSession, result aligned
 			return err
 		}
 	}
-	s.broadcastCurrentEquipmentUpgradeNotice(session, result.EquipmentUpgradeNotice)
+	if err := s.broadcastCurrentEquipmentUpgradeNotice(session, result.EquipmentUpgradeNotice); err != nil {
+		return err
+	}
 
 	for listType := range authoritativeLists {
 		if handledLists[listType] {
@@ -1184,6 +1194,9 @@ func alignedPostActionTouchesCombatPower(action alignedcmd.PostAction) bool {
 }
 
 func (s *Service) sendAlignedPostAction(session *gameSession, result alignedcmd.Result, action alignedcmd.PostAction) error {
+	if (result.EquipmentMoveFact != nil && result.EquipmentMoveFact.Changed) || alignedPostActionTouchesCombatPower(action) || action == alignedcmd.PostActionRefreshSelectedPetMoveSlots {
+		s.invalidateTownMode0Actor(session)
+	}
 	operation := result.Operation
 	switch action {
 	case alignedcmd.PostActionRefreshGuildMedalContainer:
