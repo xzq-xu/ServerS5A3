@@ -2,12 +2,19 @@ package dnfbridge
 
 import (
 	"context"
+	"errors"
 	"strconv"
 	"time"
 
-	dnfcharacterdata "longheng.io/server/internal/modules/dnf/characterdata"
 	dnfrepo "longheng.io/server/internal/modules/dnf/repository"
 )
+
+var errChannelSelectRosterMissing = errors.New("channel selection roster missing; reconnect required")
+
+func (s *Service) channelSelectRosterMissing(session *gameSession, request []byte) bool {
+	return s.options.currentClientVersion == "official-24.9" && session.channelReconnect &&
+		parseSelectCharacterRequest(request).source == "legacy_slot_or_char_id" && len(session.currentRenameRoster) == 0
+}
 
 func (s *Service) resolveSelectedCharacter(
 	ctx context.Context,
@@ -28,7 +35,11 @@ func (s *Service) resolveSelectedCharacter(
 			session.currentRenameRoster = s.cachedCurrentTagTournamentSentRoster(session, byte(server))
 		}
 		if len(session.currentRenameRoster) == 0 {
-			s.logGameEvent(session, "game-channel-select-roster-missing", "request_index", slot)
+			s.mu.Lock()
+			cacheLen := len(s.tagTournamentSentRosters)
+			s.mu.Unlock()
+			s.logWarn("game-channel-select-roster-missing", "conn_id", session.connID,
+				"channel_id", session.channel.ID, "account_id", session.accountID, "request_index", slot, "cache_len", cacheLen)
 			return 0, "", dnfrepo.CharacterRecord{}, false, slot
 		}
 	}
@@ -199,23 +210,6 @@ func (s *Service) characterForEnter(
 	if repos, ok := s.repositoryGroupFor(ctx); ok && repos.Character != nil {
 		if characterID != 0 {
 			characterKey := strconv.Itoa(int(characterID))
-			aggregate, found, err := dnfcharacterdata.NewLoader(repos).Load(ctx, characterKey, dnfcharacterdata.PartEquipment)
-			if err != nil {
-				s.logGameEvent(session, "game-upper-enter-select-dungeon-aggregate-load-failed", "character_id", characterID, "error", err)
-			} else if found {
-				loaded := aggregate.Character
-				if aggregate.Presence.Equipment {
-					if summary := equipmentRosterSummary(aggregate.Equipment); len(summary) > 0 {
-						loaded.Roster.Entry.EquipSummary = summary
-					}
-				}
-				s.attachEquipmentSummary(ctx, repos, &loaded)
-				charName := loaded.Name
-				if charName == "" {
-					charName = csharpSelectCharacterName(characterID)
-				}
-				return characterID, charName, loaded, true
-			}
 			loaded, found, err := repos.Character.Load(ctx, characterKey)
 			if err != nil {
 				s.logGameEvent(session, "game-upper-enter-select-dungeon-load-failed", "character_id", characterID, "error", err)

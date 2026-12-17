@@ -24,7 +24,7 @@ func (s *Service) freezeCurrentDungeonCardRewardStateLocked(
 	if s == nil || session == nil || runtime == nil || session.dungeon.runtime != runtime {
 		return errDungeonCardAssetOwnerUnavailable
 	}
-	if currentDungeonUsesDedicatedTowerResult(runtime) || currentSingleAntonUsesRaidRewards(runtime) {
+	if currentDungeonUsesDedicatedTowerResult(runtime) || currentSingleAntonUsesRaidRewards(runtime) || currentDungeonDisablesClearReward(runtime) {
 		return nil
 	}
 	if runtime.settlementCardRewardState != nil {
@@ -443,7 +443,7 @@ func (s *Service) selectCurrentDungeonCardLocked(
 	source string,
 ) error {
 	if session == nil || runtime == nil || session.dungeon.runtime != runtime ||
-		(currentDungeonUsesDedicatedTowerResult(runtime) || currentSingleAntonUsesRaidRewards(runtime)) ||
+		(currentDungeonUsesDedicatedTowerResult(runtime) || currentSingleAntonUsesRaidRewards(runtime) || currentDungeonDisablesClearReward(runtime)) ||
 		!runtime.settlementCardLayoutSent ||
 		runtime.settlementPhase < currentDungeonSettlementPhaseCardsRevealed ||
 		side >= dungeonCardSideCount || memberIndex >= dungeonCardSlotsPerSide {
@@ -507,7 +507,7 @@ func (s *Service) selectCurrentDungeonCardLocked(
 	// 行状态字节 = **翻牌人的队伍槽位**（修复档；回退档恒 0 = 改动前）。
 	// 客户端/厂商的 op71 语义是 `slots[牌位] = 队伍槽位`，写 0 会把队友翻的牌
 	// 算到收包者自己头上（现场 trace 实证），见 dungeon_party_card_flip_row_model.go。
-	flipPartySlot := currentDungeonCardFlipRowStateValue(session)
+	flipPartySlot := s.dungeonCardPartySlot(session, runtime)
 	slots71, rewardTupleCount := currentDungeonSelectedCardSlots(runtime, flipPartySlot)
 	body71, err := buildCurrentDungeonOp71SuccessBody(slots71)
 	if err != nil {

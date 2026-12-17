@@ -816,7 +816,15 @@ func ownerAppliedUpgradeResult(ctx context.Context, settings dnfrepo.SettingsRep
 		// upgrade_protect_ticket.go。
 		UpgradeProtectTicket:   upgradeProtectTicketPayload(result, upgradeProtectTicketMode()),
 		EquipmentUpgradeNotice: announcement,
-		UpperResponses:         responses,
+		EquipmentUpgradeOutcome: &alignedcmd.EquipmentUpgradeOutcome{
+			Mode:      result.Mode,
+			ItemID:    uint32(result.TargetItemTemplateID),
+			OldLevel:  result.OldLevel,
+			NewLevel:  result.NewLevel,
+			Succeeded: result.UpgradeSucceeded,
+			Destroyed: result.ResultCode == 3,
+		},
+		UpperResponses: responses,
 	}
 }
 
@@ -1098,6 +1106,15 @@ func ownerAppliedUpgradeTicketResult(ctx context.Context, settings dnfrepo.Setti
 		),
 		UpperResponses:         responses,
 		EquipmentUpgradeNotice: announcement,
+		EquipmentUpgradeOutcome: &alignedcmd.EquipmentUpgradeOutcome{
+			Mode:       result.Mode,
+			ItemID:     uint32(result.TargetUpdatedStack.ItemID),
+			OldLevel:   result.OldLevel,
+			NewLevel:   result.NewLevel,
+			Succeeded:  result.UpgradeSucceeded,
+			Destroyed:  false,
+			FromTicket: true,
+		},
 	}
 }
 
@@ -1921,6 +1938,9 @@ func ownerAppliedUseStackableResult(opcode uint16, cmd Command, result UseStacka
 	if result.UnlimitedUse {
 		reason += " unlimited_use=true"
 	}
+	if result.TrainingRoomPreserved {
+		reason += " training_room_preserved=true"
+	}
 	// 成功率 buff 药水：把这次记账写进同一条日志行的 reason=（复测时
 	// `grep rate_buff=` 就能看出"这次到底记上了没有、加成多少、到什么时候"）。
 	// 用 += 追加，因此不会覆盖上面任何一档的既有文案。
@@ -1942,6 +1962,9 @@ func ownerAppliedUseStackableResult(opcode uint16, cmd Command, result UseStacka
 	}
 	applied.ItemUsageChanged = result.ItemUsageChanged
 	applied.ExperienceBuffChanged = result.ExperienceBuffChanged
+	if result.UpgradeRateBuffMode != "" {
+		applied.UpgradePotionItemID = uint32(result.ItemID)
+	}
 	if result.Changed && result.RemainingCount >= 0 && result.PreviousCount > 0 &&
 		result.PreviousCount-result.RemainingCount == 1 {
 		applied.StackableConsumption = &alignedcmd.StackableConsumption{

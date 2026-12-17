@@ -17,6 +17,7 @@ const MaximumCashEarned = 20000
 
 var ErrInvalid = errors.New("invalid mileage state or purchase")
 var ErrInsufficient = errors.New("insufficient mileage")
+var ErrPurchaseLimit = errors.New("mileage purchase limit reached")
 var ErrReplay = errors.New("mileage purchase already committed")
 
 type Receipt struct {
@@ -155,8 +156,11 @@ func Redeem(a *r.AccountRecord, character, session string, serial uint64, cart [
 		}
 		cost += int64(p.Price)
 		count := s.Purchases[p.Commodity]
-		if count == math.MaxUint32 || (p.Limit != 0 && count >= p.Limit) {
+		if count == math.MaxUint32 {
 			return ErrInvalid
+		}
+		if p.Limit != 0 && count >= p.Limit {
+			return ErrPurchaseLimit
 		}
 		s.Purchases[p.Commodity] = count + 1
 	}
@@ -169,4 +173,26 @@ func Redeem(a *r.AccountRecord, character, session string, serial uint64, cart [
 	}
 	s.Receipts[character] = Receipt{session, serial}
 	return Save(a, s)
+}
+
+// GrantItemMileage credits account mileage from a consumable item (e.g.
+// [add mileage] 501). Item grants are not subject to the cash-spend or
+// daily-clear accrual caps, only the int32 balance ceiling.
+func GrantItemMileage(a *r.AccountRecord, amount uint32) (State, error) {
+	if a == nil || amount == 0 {
+		return State{}, ErrInvalid
+	}
+	s, err := Load(*a)
+	if err != nil {
+		return State{}, err
+	}
+	delta := int64(amount)
+	if s.Balance > math.MaxInt32-delta {
+		return State{}, ErrInvalid
+	}
+	s.Balance += delta
+	if err := Save(a, s); err != nil {
+		return State{}, err
+	}
+	return s, nil
 }

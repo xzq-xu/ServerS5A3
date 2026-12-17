@@ -39,7 +39,18 @@ func (s *Service) archiveExpiredGuildHistory(ctx context.Context) error {
 		return nil
 	}
 	started := time.Now()
-	stats, err := guild.ArchiveExpiredHistory(ctx, archiver, s.gameplayNow())
+	var (
+		stats guild.ArchiveHistoryStats
+		err   error
+	)
+	func() {
+		endMutation := s.guildMutationGate.Begin()
+		defer endMutation()
+		stats, err = guild.ArchiveExpiredHistory(ctx, archiver, s.gameplayNow())
+		if err == nil && stats.TotalArchived() > 0 {
+			s.noteGuildStateMutated(0)
+		}
+	}()
 	if err != nil {
 		return fmt.Errorf("guild history startup archive: %w", err)
 	}
@@ -136,7 +147,7 @@ func (c *guildPresenceReadCache) sharedOnlineChannels(s *Service, g *guild.Guild
 
 func (c *guildPresenceReadCache) sharedOnlineCount(s *Service, g *guild.Guild) (int, time.Time) {
 	if c == nil || g == nil {
-		return len(s.currentGuildOnlineChannels(g, nil)), s.gameplayNow()
+		return s.currentGuildOnlineCount(g, nil), s.gameplayNow()
 	}
 	c.metaMu.Lock()
 	if c.metaGuild == g {
@@ -149,7 +160,7 @@ func (c *guildPresenceReadCache) sharedOnlineCount(s *Service, g *guild.Guild) (
 		}
 		c.metaMu.Unlock()
 		now := s.gameplayNow()
-		count := len(s.currentGuildOnlineChannels(g, nil))
+		count := s.currentGuildOnlineCount(g, nil)
 		c.metaMu.Lock()
 		if c.metaGuild == g && c.metaVersion == version {
 			if !c.metaOnlineValid || c.metaOnlineGuildID != g.ID || c.metaOnlineVersion != version {
@@ -248,6 +259,8 @@ func (s *Service) readCurrentGuildDisplayShared(ctx context.Context, source boun
 		defer shared.mu.Unlock()
 	}
 	var result *guild.Guild
+	// A failed prewarm does not replace the authoritative transaction's error.
+	_ = guild.WarmGuildReadSnapshot(ctx, repos.Settings)
 	err := reader.WithinGuildRead(ctx, func(view r.GuildReadView) error {
 		if !s.boundGameSessionCharacterCurrent(source) {
 			return guild.ErrCharacterNotFound

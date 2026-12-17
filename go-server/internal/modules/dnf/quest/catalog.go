@@ -17,6 +17,7 @@ import (
 )
 
 const DefaultList = "n_quest/quest.lst"
+const StoryBookList = "n_quest/storybookquest.etc"
 
 var ErrCatalogEmpty = errors.New("dnf quest catalog is empty")
 
@@ -108,8 +109,9 @@ type FinishRewardPlan struct {
 // Definition is the subset of a PVF quest definition required to decide
 // whether the quest belongs in ENUM_NOTIPACKET_ACCEPTABLE_QUEST_LIST.
 type Definition struct {
-	ID   int64
-	Path string
+	AccountQuest bool
+	ID           int64
+	Path         string
 	// Name 是 PVF [name] 的原文。90CN 真档实测：n_quest/quest.lst 的 2996 条里
 	// 2741 条带该段（另 255 条没有），所以调用方必须自己决定缺段时怎么显示，
 	// 不能在这里补默认文案。
@@ -174,6 +176,8 @@ type Definition struct {
 }
 
 type Catalog struct {
+	storyBookIDs         map[int64]struct{}
+	swordGhostEnabled    bool
 	monsterMaterialIndex map[int64][]monsterMaterialScope
 	ordered              []Definition
 	byID                 map[int64]Definition
@@ -186,12 +190,15 @@ type Snapshot struct {
 }
 
 type CharacterEligibility struct {
-	weddingPartner             string
-	Level                      int
-	Job                        int
-	GrowType                   int
-	epicRoadEvent350Enabled    bool
-	epicRoadEvent350Recognized bool
+	StoryBooks                      StoryBooks
+	weddingPartner                  string
+	Level                           int
+	Job                             int
+	GrowType                        int
+	epicRoadEvent350Enabled         bool
+	epicRoadEvent350Recognized      bool
+	bastetOrdealEvent2471Enabled    bool
+	bastetOrdealEvent2471Recognized bool
 }
 
 type EligibilityResult struct {
@@ -253,8 +260,9 @@ func Load(ctx context.Context, index *dnfpvf.Index) (*Catalog, error) {
 		return nil, ErrCatalogEmpty
 	}
 	catalog := &Catalog{
-		ordered: make([]Definition, 0, len(entries)),
-		byID:    make(map[int64]Definition, len(entries)),
+		swordGhostEnabled: index.HasCharacterBranch(0, 5),
+		ordered:           make([]Definition, 0, len(entries)),
+		byID:              make(map[int64]Definition, len(entries)),
 	}
 	for _, entry := range entries {
 		if err := ctx.Err(); err != nil {
@@ -277,9 +285,26 @@ func Load(ctx context.Context, index *dnfpvf.Index) (*Catalog, error) {
 	if len(catalog.ordered) == 0 {
 		return nil, ErrCatalogEmpty
 	}
+	if doc, ok := index.Document(StoryBookList); ok {
+		catalog.storyBookIDs = make(map[int64]struct{})
+		for _, sequence := range sectionIntGroups(doc, "sequence") {
+			for _, id := range sequence {
+				if catalog.byID[id].AccountQuest {
+					catalog.storyBookIDs[id] = struct{}{}
+				}
+			}
+		}
+	}
 	catalog.buildMonsterMaterialIndex()
 	return catalog, nil
 }
+
+func (c *Catalog) IsStoryBookQuest(id int64) bool {
+	_, ok := c.storyBookIDs[id]
+	return ok
+}
+
+func (c *Catalog) HasStoryBookQuests() bool { return len(c.storyBookIDs) != 0 }
 
 func (c *Catalog) Snapshot() Snapshot {
 	if c == nil {
@@ -554,6 +579,9 @@ func (c *Catalog) decideAcceptForDefinition(definition Definition, character Cha
 		return AcceptRejected, ErrQuestAcceptEventItemsRequired
 	}
 	if existing, known := questStateFor(record, definition.ID); known && isActiveQuestStatus(existing.Status) {
+		if c.IsStoryBookQuest(definition.ID) && !character.StoryBooks.pending(definition.ID) {
+			return AcceptRejected, ErrQuestNotAcceptable
+		}
 		return AcceptIdempotent, nil
 	}
 	if !c.definitionAcceptable(definition, character, record, completed, active, false) {
@@ -802,6 +830,8 @@ func parseDefinition(entry dnfpvf.ListEntry, doc *dnfpvf.Document) Definition {
 		GrowType:     -1,
 		ExposedByNPC: -1,
 	}
+	accountQuest, _ := doc.Int("account quest")
+	definition.AccountQuest = accountQuest == 1
 	definition.Name, _ = doc.Text("name")
 	definition.DependMessage = questPresentationText(doc, "depend message")
 	definition.ConditionMessage = questPresentationText(doc, "condition message")
@@ -1247,9 +1277,14 @@ func boundedTriggerChannel(value int64) uint32 {
 }
 
 func (c *Catalog) definitionAcceptable(definition Definition, character CharacterEligibility, record dnfrepo.QuestRecord, completed, active map[int64]struct{}, includeActive bool) bool {
+	if c.IsStoryBookQuest(definition.ID) && !character.StoryBooks.pending(definition.ID) {
+		return false
+	}
 	_, alreadyActive := active[definition.ID]
 	allowedEpicRoad := character.epicRoadEvent350Recognized && (character.epicRoadEvent350Enabled || alreadyActive) && (definition.ID == 5578 || definition.ID == 5579)
-	if definition.ExposedByNPC == 0 || (definition.IsEvent && !allowedEpicRoad) || definition.HasCreatureRequirement || definition.HasExpertRequirement {
+	allowedBastetOrdeal := character.bastetOrdealEvent2471Recognized && (character.bastetOrdealEvent2471Enabled || alreadyActive) && (definition.ID == 8914 || definition.ID == 8915 || bastetOrdealTutorialQuest(definition))
+	allowedSpecialEvent := allowedEpicRoad || allowedBastetOrdeal
+	if definition.ExposedByNPC == 0 || (definition.IsEvent && !allowedSpecialEvent) || definition.HasCreatureRequirement || definition.HasExpertRequirement {
 		return false
 	}
 	grade := normalizeQuestTag(definition.Grade)
@@ -1257,7 +1292,7 @@ func (c *Catalog) definitionAcceptable(definition Definition, character Characte
 		return false
 	}
 	allowedWedding := weddingPreparationDefinition(definition) && character.weddingPartner != ""
-	if !(selectableGrade(grade) || allowedEpicRoad && grade == "special" || allowedWedding) || grade == "training" {
+	if !(selectableGrade(grade) || allowedSpecialEvent && grade == "special" || allowedWedding) || grade == "training" {
 		return false
 	}
 	if character.Level < definition.LevelMin || character.Level > definition.LevelMax {
@@ -1273,13 +1308,19 @@ func (c *Catalog) definitionAcceptable(definition Definition, character Characte
 		normalizeQuestTag(definition.RewardType) == "grow type" {
 		return false
 	}
+	// The current swordman UI uses the forest family. Keep old definitions
+	// for profession books and existing active work, but offer only its real
+	// forest replacement for a new transfer.
+	if !alreadyActive && c.legacySwordmanTransferReplacedByForest(definition, character) {
+		return false
+	}
 	// A completed successor proves the character already passed this branch,
 	// even when the older-generation branch never recorded that as a collision.
 	// This is the renewal-forest / legacy-transfer overlap: 3155 consumes any
 	// one of the level-15 forest variants, while the legacy 转职 quests (for
-	// example 12757) hang off 3155. Offering a forest node again after 3155 is
-	// complete produces two initial-transfer choices for the same character.
-	if !alreadyActive && c.initialClassChangeSuperseded(definition, completed) {
+	// example 12757) hang off 3155. The current untransferred swordman choices
+	// have the narrow exception below; other obsolete branches stay hidden.
+	if !alreadyActive && c.initialClassChangeSuperseded(definition, character, completed) {
 		return false
 	}
 	if !definitionMatchesCharacter(definition, character) {
@@ -1327,6 +1368,9 @@ func (c *Catalog) definitionAcceptable(definition Definition, character Characte
 		if _, exists := completed[collision]; exists {
 			return false
 		}
+	}
+	if !c.swordmanAwakeningEntryAcceptable(definition, character, record, completed, active) {
+		return false
 	}
 	return true
 }
@@ -1387,15 +1431,19 @@ func awakeningRewardAcceptable(definition Definition, character CharacterEligibi
 // initialClassChangeSuperseded rejects an older initial-transfer branch when a
 // completed quest directly names it in [pre required quest]. PVF 3155 is the
 // common successor of every level-15 "守护森林的战斗" variant, so its completed
-// row proves that the character has already chosen one of those branches. The
-// rule is deliberately limited to [job change quest] 1 and does not alter the
-// visibility of ordinary prerequisites or active work.
-func (c *Catalog) initialClassChangeSuperseded(definition Definition, completed map[int64]struct{}) bool {
+// row normally proves that the character already passed that branch. The current
+// swordman UI still selects a forest transfer while grow_type is zero, however;
+// a historical completed 3155 alone must not suppress its real grow rewards.
+// Other successors, collision checks and active-family exclusion remain in force.
+func (c *Catalog) initialClassChangeSuperseded(definition Definition, character CharacterEligibility, completed map[int64]struct{}) bool {
 	if definition.JobChangeQuest != 1 {
 		return false
 	}
 	for completedID := range completed {
 		if completedID == definition.ID {
+			continue
+		}
+		if c.SwordGhostEnabled() && completedID == 3155 && swordmanForestTransferAllowsCompleted3155(definition, character) {
 			continue
 		}
 		successor, known := c.byID[completedID]
@@ -1411,6 +1459,71 @@ func (c *Catalog) initialClassChangeSuperseded(definition Definition, completed 
 		}
 	}
 	return false
+}
+
+// swordmanForestTransferAllowsCompleted3155 recognizes only the five real
+// forest choices verified in the current PVF. Item-reward placeholders, dummy
+// entries and other jobs retain the original successor policy.
+func swordmanForestTransferAllowsCompleted3155(definition Definition, character CharacterEligibility) bool {
+	if character.Job != 0 || character.GrowType != 0 || definition.JobChangeQuest != 1 ||
+		normalizeQuestTag(definition.Grade) != "epic" {
+		return false
+	}
+	var expected byte
+	switch definition.ID {
+	case 6931, 6932, 6933, 6934:
+		expected = byte(definition.ID - 6930)
+	case 7104:
+		expected = 5
+	default:
+		return false
+	}
+	request, valid := classChangeRequest(definition)
+	if !valid || request.GrowNumber != expected || len(definition.PreRequiredGroups) != 1 ||
+		len(definition.PreRequiredGroups[0]) != 1 || definition.PreRequiredGroups[0][0] != 3153 ||
+		len(definition.TargetCharacterRules) != 1 {
+		return false
+	}
+	target := definition.TargetCharacterRules[0]
+	return normalizeQuestTag(target.JobTag) == "swordman" && target.FirstGrowType == 0 && target.AwakeningStage == -1
+}
+
+// legacySwordmanTransferReplacedByForest filters only new acceptance. Its
+// counterpart lookup checks immutable definitions, never list/accept planning,
+// so it cannot recurse into definitionAcceptable or alter profession rewards.
+func (c *Catalog) legacySwordmanTransferReplacedByForest(definition Definition, character CharacterEligibility) bool {
+	if !c.SwordGhostEnabled() || character.Job != 0 || character.GrowType != 0 || definition.JobChangeQuest != 1 ||
+		normalizeQuestTag(definition.Grade) != "common unique" || normalizeQuestTag(definition.Job) != "swordman" ||
+		len(definition.PreRequiredGroups) != 1 || len(definition.PreRequiredGroups[0]) != 1 ||
+		definition.PreRequiredGroups[0][0] != 3155 {
+		return false
+	}
+	var counterpart int64
+	var expected byte
+	switch definition.ID {
+	case 7803:
+		counterpart, expected = 6931, 1
+	case 7807:
+		counterpart, expected = 6932, 2
+	case 7810:
+		counterpart, expected = 6933, 3
+	case 7814:
+		counterpart, expected = 6934, 4
+	case 5151:
+		counterpart, expected = 7104, 5
+	default:
+		return false
+	}
+	request, valid := classChangeRequest(definition)
+	if !valid || request.GrowNumber != expected {
+		return false
+	}
+	forest, found := c.Find(counterpart)
+	if !found || !swordmanForestTransferAllowsCompleted3155(forest, character) {
+		return false
+	}
+	forestReward, valid := classChangeRequest(forest)
+	return valid && forestReward.GrowNumber == expected
 }
 
 // activeClassChangeConflict rejects a second unsettled initial-transfer task

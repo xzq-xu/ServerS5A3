@@ -55,6 +55,7 @@ func TestGameplayModuleRegistryRejectsDuplicateOwnership(t *testing.T) {
 
 func TestCurrentGameplayModulesHaveIndependentRegisteredOwners(t *testing.T) {
 	wantNames := []string{
+		"fame-rank-web",
 		"wedding",
 		"chat",
 		"aiken-upgrade",
@@ -65,6 +66,7 @@ func TestCurrentGameplayModulesHaveIndependentRegisteredOwners(t *testing.T) {
 		"pvp",
 		"lucky-fatigue",
 		"npc-shop",
+		"black-diamond-secret-shop",
 		"cera-shop",
 		"cera-package",
 		"premium-service",
@@ -112,6 +114,7 @@ func TestCurrentGameplayModulesHaveIndependentRegisteredOwners(t *testing.T) {
 		"adventure-info",
 		"title-book",
 		"clone-title",
+		"weapon-skin-demo",
 		"achievement",
 		"emotion",
 		"joust",

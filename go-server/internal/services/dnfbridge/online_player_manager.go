@@ -16,6 +16,9 @@ import (
 
 // onlinePlayerInfo is one player's town presence state.
 type onlinePlayerInfo struct {
+	visualOrdinary     bool
+	visualSuppressed   bool // 结算重试的逻辑落点不发布模型。
+	visualVersion      uint64
 	presenceGeneration uint64 // OnlinePlayerManager.mu; immutable after EnterArea
 	CharacterID        uint16
 	AccountID          string
@@ -142,6 +145,7 @@ type townMode0Inflight struct {
 // OnlinePlayerManager tracks online players grouped by (TownID, AreaID)
 // and provides broadcast capabilities for town multiplayer visibility.
 type OnlinePlayerManager struct {
+	visual                 townVisualIndex
 	nextPresenceGeneration uint64
 	mu                     sync.RWMutex
 	byArea                 map[areaKey]map[uint16]*onlinePlayerInfo // areaKey -> characterID -> info
@@ -271,6 +275,13 @@ func (m *OnlinePlayerManager) EnterArea(info *onlinePlayerInfo) []onlinePlayerIn
 	}
 	m.byArea[key][info.CharacterID] = info
 	m.byChar[info.CharacterID] = key
+	if info.visualOrdinary {
+		m.ensureVisualViewLocked(info.CharacterID)
+	}
+	if info.Session != nil {
+		info.Session.visualChatUntil.Store(0)
+		info.Session.visualFocusUntil.Store(0)
+	}
 
 	// Collect other players in the area.
 	others := make([]onlinePlayerInfo, 0, len(m.byArea[key])-1)
@@ -530,6 +541,7 @@ func (m *OnlinePlayerManager) removeFromAreaLocked(characterID uint16) {
 	if !ok {
 		return
 	}
+	m.forgetVisualLocked(characterID)
 	delete(m.byChar, characterID)
 	if area := m.byArea[key]; area != nil {
 		delete(area, characterID)
@@ -621,12 +633,44 @@ func (s *Service) sendTownRemoteActorStateWithPartyFrame(
 
 var errTownDisplayEligibilityChanged = errors.New("town display eligibility changed before delivery")
 
+type townRemoteActorFullBatchKey struct {
+	characterID uint16
+	remoteOwner byte
+}
+
+type townRemoteActorFullBatchEntry struct {
+	charID         uint16
+	charName       string
+	character      dnfrepo.CharacterRecord
+	hasCharacter   bool
+	mode0Body      []byte
+	mode1Body      []byte
+	weddingBody    []byte
+	hasWeddingBody bool
+}
+
+type townRemoteActorFullBatch map[townRemoteActorFullBatchKey]*townRemoteActorFullBatchEntry
+
+func (s *Service) sendTownRemoteActorStateWithPartyFrameBatched(
+	target *gameSession,
+	actor onlinePlayerInfo,
+	source string,
+	partyFrame bool,
+	batch townRemoteActorFullBatch,
+) error {
+	return s.sendTownRemoteActorStateCheckedBatched(target, actor, source, partyFrame, nil, batch)
+}
+
 func (s *Service) sendTownRemoteActorStateChecked(target *gameSession, actor onlinePlayerInfo, source string, partyFrame bool, current func() bool) error {
+	return s.sendTownRemoteActorStateCheckedBatched(target, actor, source, partyFrame, current, nil)
+}
+
+func (s *Service) sendTownRemoteActorStateCheckedBatched(target *gameSession, actor onlinePlayerInfo, source string, partyFrame bool, current func() bool, batch townRemoteActorFullBatch) error {
 	// A membership change can promote a lightweight actor while its body is
 	// being built. Neither attempt writes a prefix on this error, so rebuild
 	// once from the current membership rather than closing a healthy stream.
 	for attempt := 0; attempt < 2; attempt++ {
-		err := s.sendTownRemoteActorStateAttempt(target, actor, source, partyFrame, current)
+		err := s.sendTownRemoteActorStateAttemptBatched(target, actor, source, partyFrame, current, batch)
 		if !errors.Is(err, errTownDisplayEligibilityChanged) {
 			return err
 		}
@@ -639,14 +683,17 @@ func (s *Service) invalidateTownMode0Actor(session *gameSession) {
 		return
 	}
 	invalidateCurrentCrossSceneAppearance(session)
-	if s == nil || s.onlinePlayers == nil {
+	if s == nil {
 		return
 	}
 	s.mu.Lock()
 	charID := session.selectedCharacterID
 	s.mu.Unlock()
 	if charID != 0 {
-		s.onlinePlayers.InvalidateMode0Cache(charID)
+		s.invalidatePrivateCombatSnapshot(charID)
+		if s.onlinePlayers != nil {
+			s.onlinePlayers.InvalidateMode0Cache(charID)
+		}
 	}
 }
 
@@ -654,6 +701,7 @@ func (s *Service) invalidateTownMode0Character(characterID uint16) {
 	if s == nil || characterID == 0 {
 		return
 	}
+	s.invalidatePrivateCombatSnapshot(characterID)
 	if session, online := s.onlineGameSession(characterID); online && session != nil {
 		invalidateCurrentCrossSceneAppearance(session)
 	}
@@ -779,6 +827,10 @@ func (s *Service) loadOrBuildTownDisplayMode0(
 }
 
 func (s *Service) sendTownRemoteActorStateAttempt(target *gameSession, actor onlinePlayerInfo, source string, partyFrame bool, current func() bool) error {
+	return s.sendTownRemoteActorStateAttemptBatched(target, actor, source, partyFrame, current, nil)
+}
+
+func (s *Service) sendTownRemoteActorStateAttemptBatched(target *gameSession, actor onlinePlayerInfo, source string, partyFrame bool, current func() bool, batch townRemoteActorFullBatch) error {
 	constructionStarted := time.Now()
 	if target == nil || target.conn == nil || actor.Session == nil || actor.CharacterID == 0 {
 		return nil
@@ -817,7 +869,21 @@ func (s *Service) sendTownRemoteActorStateAttempt(target *gameSession, actor onl
 		cachedWeddingBody    []byte
 		hasCachedWeddingBody bool
 	)
-	if displayOnly && s.onlinePlayers != nil && actorIdentity.session != nil {
+	var batchEntry *townRemoteActorFullBatchEntry
+	batchKey := townRemoteActorFullBatchKey{characterID: actor.CharacterID, remoteOwner: remoteOwner}
+	if !displayOnly && !partyFrame && batch != nil {
+		batchEntry = batch[batchKey]
+	}
+	if batchEntry != nil {
+		charID = batchEntry.charID
+		charName = batchEntry.charName
+		character = batchEntry.character
+		hasCharacter = batchEntry.hasCharacter
+		mode0Body = batchEntry.mode0Body
+		mode1Body = batchEntry.mode1Body
+		cachedWeddingBody = batchEntry.weddingBody
+		hasCachedWeddingBody = batchEntry.hasWeddingBody
+	} else if displayOnly && s.onlinePlayers != nil && actorIdentity.session != nil {
 		cacheKey := townMode0CacheKey{
 			characterID:   actor.CharacterID,
 			generation:    actorIdentity.generation,
@@ -874,6 +940,7 @@ func (s *Service) sendTownRemoteActorStateAttempt(target *gameSession, actor onl
 				character,
 				hasCharacter,
 			)
+			ctx = withRemoteActorEquipmentProjection(ctx)
 			if peerSkillPageTownEnabled() {
 				// Mark this ctx as "the body built from it goes to a peer" so the mode1 tail
 				// carries the real skill/switch page (same gate the dungeon-party path uses).
@@ -891,6 +958,22 @@ func (s *Service) sendTownRemoteActorStateAttempt(target *gameSession, actor onl
 				remoteOwner,
 				true,
 			)
+			if !partyFrame && batch != nil {
+				weddingBody, weddingErr := s.currentWeddingPeerInfo(ctx, character)
+				entry := &townRemoteActorFullBatchEntry{
+					charID:         charID,
+					charName:       charName,
+					character:      character,
+					hasCharacter:   hasCharacter,
+					mode0Body:      mode0Body,
+					mode1Body:      mode1Body,
+					weddingBody:    weddingBody,
+					hasWeddingBody: weddingErr == nil,
+				}
+				batch[batchKey] = entry
+				cachedWeddingBody = entry.weddingBody
+				hasCachedWeddingBody = entry.hasWeddingBody
+			}
 		}
 	}
 	// Clone appearance uses this independent carrier even for display-only
@@ -1166,6 +1249,7 @@ func (s *Service) rebindTownCopresenceAfterDungeonReturn(
 	}
 	playerInfo.RaidBattleInstance = raidBattle
 	_, oldOthers := s.onlinePlayers.LeaveArea(characterID)
+	playerInfo.visualOrdinary = s.ordinaryVisualTown(*playerInfo)
 	newOthers := s.onlinePlayers.EnterArea(playerInfo)
 	releaseRaid()
 	if len(oldOthers) > 0 {
@@ -1190,11 +1274,16 @@ func (s *Service) rebindTownCopresenceAfterDungeonReturn(
 		}
 		for i := range newOthers {
 			peer := newOthers[i]
-			if peer.Session == nil {
+			if peer.Session == nil || peer.Session == session || peer.CharacterID == characterID ||
+				!containsRuntimePartyMember(runtimePartyMembers(partyStateAfter), peer.CharacterID) {
 				continue
 			}
 			s.queueTownPeerDelivery(peer, source+"_dungeon_return_peer_roster_rebind", nil, func() error {
 				peerState := s.townCopresenceActorPartyState(peer.Session)
+				if peerState.PartyID != partyStateAfter.PartyID ||
+					!containsRuntimePartyMember(runtimePartyMembers(peerState), characterID) {
+					return nil
+				}
 				return s.sendRuntimePartyRosterLocal(peer.Session, peerState, source+"_dungeon_return_peer_roster_rebind")
 			})
 		}
@@ -1217,7 +1306,22 @@ func (s *Service) rebindTownCopresenceAfterDungeonReturn(
 // complete authoritative op24 packet; replaying a second self-containing op24
 // here rebinds the local actor and breaks camera ownership.
 func (s *Service) broadcastTownPlayerEnter(newPlayer *onlinePlayerInfo, others []onlinePlayerInfo) {
+	s.broadcastTownPlayerEnterRoster(newPlayer, others, nil)
+}
+func (s *Service) broadcastTownPlayerEnterRoster(newPlayer *onlinePlayerInfo, others, frozen []onlinePlayerInfo) {
 	if s == nil || s.onlinePlayers == nil || newPlayer == nil || newPlayer.Session == nil {
+		return
+	}
+	if s.ordinaryVisualTown(*newPlayer) {
+		for _, peer := range others {
+			s.queueTownVisualRefresh(peer)
+		}
+		if err := s.reconcileTownViewer(*newPlayer, frozen); err != nil {
+			s.logGameEvent(newPlayer.Session, "town-visibility-install-failed", "error", err)
+		}
+		s.scheduleTownVisualRefresh(*newPlayer)
+		s.projectCurrentExpertJobStoresToNewcomer(newPlayer.Session, newPlayer, "town_area_entry_store_projection")
+		s.projectCurrentUpgradeRoomsToNewcomer(newPlayer.Session, newPlayer)
 		return
 	}
 	peers := append([]onlinePlayerInfo(nil), others...)
@@ -1286,6 +1390,7 @@ func (s *Service) broadcastTownPlayerEnter(newPlayer *onlinePlayerInfo, others [
 		newPlayer,
 		"town_area_entry_store_projection",
 	)
+	s.projectCurrentUpgradeRoomsToNewcomer(newPlayer.Session, newPlayer)
 }
 
 // sendTownRemotePartyActors restores party members that are online in another
@@ -1563,7 +1668,7 @@ func (s *Service) broadcastTownPlayerAreaChange(
 // 一直按 100 走（现场报障「我视角看对方走得很慢」），而移动方自己走本机速度
 // （「对方自己视角很正常速度很快」）——两边因此不对称。
 // 逐字节证据与厂商对照见 initial_town_location_notifications.go 的 townPeerMotionStateEnv。
-func (s *Service) broadcastTownPlayerMove(mover *onlinePlayerInfo, others []onlinePlayerInfo) {
+func (s *Service) broadcastTownPlayerMove(mover *onlinePlayerInfo, others []onlinePlayerInfo, count int) {
 	if s == nil || s.onlinePlayers == nil || mover == nil || len(others) == 0 {
 		return
 	}
@@ -1577,8 +1682,25 @@ func (s *Service) broadcastTownPlayerMove(mover *onlinePlayerInfo, others []onli
 	moveBody := buildCurrentTownUserPositionNotificationBodyWithMotionState(
 		actorKey, mover.PositionX, mover.PositionY, mover.Direction, motionState,
 	)
+	interval := s.townVisibilityConfig().interval
+	var priority map[uint16]int
+	if count > 15 && interval > 0 && s.ordinaryVisualTown(*mover) {
+		now := s.gameplayNow()
+		priority = s.townVisualPriorities(*mover, others, now)
+		s.expertJobStoreMu.Lock()
+		owner := s.expertJobStores[mover.CharacterID] != nil
+		s.expertJobStoreMu.Unlock()
+		if owner || now.UnixNano() < mover.Session.visualChatUntil.Load() {
+			priority = nil
+		}
+	}
 	for i := range others {
+		if others[i].Session != nil && priority != nil && priority[others[i].CharacterID] != townVisibleMust {
+			s.throttleTownMove(others[i], *mover, currentTownUserPositionNotificationMsgID, moveBody, "town_copresence_move_0x0016", interval)
+			continue
+		}
 		if others[i].Session != nil && (!s.currentAntonWaitingArea(mover.TownID, mover.AreaID) || s.onlinePlayers.PeerInSameArea(mover.CharacterID, others[i].CharacterID)) {
+			s.cancelTownMoveTail(others[i], *mover)
 			s.queueTownPeerPacket(others[i], mover,
 				currentTownUserPositionNotificationMsgID, moveBody,
 				"town_copresence_move_0x0016")
@@ -1593,6 +1715,7 @@ func (s *Service) cleanupOnlinePlayer(session *gameSession) {
 		return
 	}
 	s.closeCurrentExpertJobStoreSession(session, false)
+	s.cleanupUpgradeRoomSession(session)
 	_, others, removed := s.onlinePlayers.LeaveAreaSession(session.selectedCharacterID, session)
 	if !removed {
 		return

@@ -18,30 +18,31 @@ import (
 // The online raid owns these values. Notifications are projections of this
 // instance, never substitutes for an admission transaction or a cleared map.
 type runtimeRaidBattle struct {
-	FiendWar               *fiendwar.FiendWarBattle
-	FiendWarConfig         *fiendwar.FiendWarConfig
-	FiendWarEndedAt        time.Time
-	FiendWarMaps           map[string]map[int64]bool
-	FiendWarEncounters     map[int]currentFiendWarEncounter
-	FiendWarRetreatRuns    map[string]bool
-	FiendWarClearCounts    map[uint16]uint32
-	FiendWarAdmissionClaim currentFiendWarAdmissionClaim
-	LukeMemberRoutes       map[uint16]currentLukeMemberRoute
-	LukeSanctumMazeGroup   *currentLukeSanctumMazeGroup
-	InstanceID             string
-	EntryDebit             *raid.EntryDebit
-	Mode                   byte
-	ChannelID              int
-	ChannelType            byte
-	Single                 bool
-	Phase                  byte
-	StartedAt              time.Time
-	EnterAfter             time.Time
-	Deadline               time.Time
-	Configuration          raid.BattleConfiguration
-	Dungeons               []raid.DungeonState
-	SingleSequence         []uint32
-	SingleIndex            int
+	FiendWar                 *fiendwar.FiendWarBattle
+	FiendWarConfig           *fiendwar.FiendWarConfig
+	FiendWarEndedAt          time.Time
+	FiendWarMaps             map[string]map[int64]bool
+	FiendWarEncounters       map[int]currentFiendWarEncounter
+	FiendWarRetreatRuns      map[string]bool
+	FiendWarClearCounts      map[uint16]uint32
+	FiendWarAdmissionClaim   currentFiendWarAdmissionClaim
+	FiendWarAdmissionBackoff map[int]time.Time
+	LukeMemberRoutes         map[uint16]currentLukeMemberRoute
+	LukeSanctumMazeGroup     *currentLukeSanctumMazeGroup
+	InstanceID               string
+	EntryDebit               *raid.EntryDebit
+	Mode                     byte
+	ChannelID                int
+	ChannelType              byte
+	Single                   bool
+	Phase                    byte
+	StartedAt                time.Time
+	EnterAfter               time.Time
+	Deadline                 time.Time
+	Configuration            raid.BattleConfiguration
+	Dungeons                 []raid.DungeonState
+	SingleSequence           []uint32
+	SingleIndex              int
 	// Frozen from the single catalog and symbol table before admission cost.
 	SingleHPSymbols map[uint32]uint32
 	// Shared literal/symbol/timer executor; Mode 2 must carry an actual Luke
@@ -103,6 +104,10 @@ func cloneRuntimeRaidBattle(b *runtimeRaidBattle) *runtimeRaidBattle {
 	}
 	v.FiendWarAdmissionClaim.Participants = append([]uint16(nil), b.FiendWarAdmissionClaim.Participants...)
 	v.FiendWarAdmissionClaim.Members = append([]currentFiendWarAdmissionMember(nil), b.FiendWarAdmissionClaim.Members...)
+	v.FiendWarAdmissionBackoff = make(map[int]time.Time, len(b.FiendWarAdmissionBackoff))
+	for area, until := range b.FiendWarAdmissionBackoff {
+		v.FiendWarAdmissionBackoff[area] = until
+	}
 	v.FiendWarClearCounts = make(map[uint16]uint32, len(b.FiendWarClearCounts))
 	for id, n := range b.FiendWarClearCounts {
 		v.FiendWarClearCounts[id] = n
@@ -442,7 +447,11 @@ func (s *Service) sendCurrentRaidBattleState(session *gameSession, state runtime
 	if b.FiendWar != nil {
 		session.raidProjection.mu.Lock()
 		defer session.raidProjection.mu.Unlock()
-		return s.sendCurrentFiendWarProjectionLocked(session, state, true, false)
+		latest, err := s.latestCurrentRaidProjectionState(session, state)
+		if err != nil {
+			return err
+		}
+		return s.sendCurrentFiendWarProjectionPreparedLocked(session, latest, true, false)
 	}
 	session.raidProjection.mu.Lock()
 	defer session.raidProjection.mu.Unlock()

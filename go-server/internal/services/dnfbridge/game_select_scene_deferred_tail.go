@@ -443,13 +443,14 @@ func (s *Service) sendDeferredSelectSceneTail(session *gameSession, source strin
 		if err := s.restoreAttendanceMarbleBuffs(session); err != nil {
 			return err
 		}
-		if err := s.sendCurrentExperiencePotionEffects(session); err != nil {
+		if err := s.sendCurrentPotionEffects(session, 0); err != nil {
 			return err
 		}
 		session.sceneBootstrapTailPostStage = currentDeferredSelectSceneTailComplete
 	}
 	session.sceneBootstrapTailSent = true
 	session.sceneBootstrapTailDeferred = false
+	markCurrentCompletedTownReturnSettled(session)
 	s.logGameEvent(session, "game-select-scene-tail-active-finished",
 		"source", source,
 		"char_id", session.selectedCharacterID,

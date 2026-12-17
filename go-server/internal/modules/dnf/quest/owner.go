@@ -147,6 +147,26 @@ func (o *Owner) ApplyAcceptAt(ctx context.Context, catalog *Catalog, eligibility
 		return AcceptResult{}, ErrQuestIDRequired
 	}
 	definition, found := catalog.Find(int64(cmd.QuestID))
+	if found && catalog.IsStoryBookQuest(definition.ID) {
+		// Serialize the account check with op34 on every character.
+		if o.repositories.CharacterSettlement == nil {
+			return AcceptResult{}, ErrOwnerUnavailable
+		}
+		var result AcceptResult
+		err := o.repositories.CharacterSettlement.WithinCharacterSettlement(ctx, strconv.Itoa(int(cmd.SelectedCharacterID)), func(tx dnfrepo.Group) error {
+			owner, err := NewOwner(tx)
+			if err != nil {
+				return err
+			}
+			eligibility.StoryBooks, err = LoadStoryBooks(ctx, tx.Account, cmd.AccountID)
+			if err != nil {
+				return err
+			}
+			result, err = owner.applyAcceptAt(ctx, catalog, eligibility, cmd, now, false)
+			return err
+		})
+		return result, err
+	}
 	if !found || !weddingPreparationDefinition(definition) {
 		return o.applyAcceptAt(ctx, catalog, eligibility, cmd, now, false)
 	}
@@ -236,9 +256,9 @@ func (o *Owner) applyAcceptAt(ctx context.Context, catalog *Catalog, eligibility
 	}
 	before := record
 	record = dnfrepo.CloneQuest(record)
-	// The explicitly enabled350 prerequisites retain exact physical ownership.
+	// Account unlocks and recognized event prerequisites retain exact physical ownership.
 	// This narrow policy does not change ordinary legacy quest acceptance.
-	if cmd.QuestID == 5578 || cmd.QuestID == 5579 {
+	if cmd.QuestID == 5578 || cmd.QuestID == 5579 || (eligibility.bastetOrdealEvent2471Recognized && catalog.IsBastetOrdealQuest(int64(cmd.QuestID))) || catalog.IsStoryBookQuest(int64(cmd.QuestID)) {
 		if strings.TrimSpace(character.CharacterID) != characterID || strings.TrimSpace(cmd.AccountID) == "" || strings.TrimSpace(character.AccountID) != strings.TrimSpace(cmd.AccountID) {
 			return AcceptResult{}, ErrCharacterNotFound
 		}
@@ -732,13 +752,14 @@ func seekingMissingMask(ctx context.Context, inventory dnfrepo.InventoryReposito
 	if err != nil || !ok {
 		return 0
 	}
+	now := time.Now().UTC()
 	var mask int64
 	for index, itemID := range itemIDs {
 		required := int64(1)
 		if index < len(counts) && counts[index] > 0 {
 			required = counts[index]
 		}
-		if countItemInMain(record, itemID) < required && index < 63 {
+		if countItemInMainAt(record, itemID, now) < required && index < 63 {
 			mask |= 1 << index
 		}
 	}
@@ -746,9 +767,16 @@ func seekingMissingMask(ctx context.Context, inventory dnfrepo.InventoryReposito
 }
 
 func countItemInMain(record dnfrepo.InventoryRecord, itemID int64) int64 {
+	return countItemInMainAt(record, itemID, time.Now().UTC())
+}
+
+func countItemInMainAt(record dnfrepo.InventoryRecord, itemID int64, now time.Time) int64 {
 	var total int64
 	for key, stack := range record.Slots {
 		if !strings.HasPrefix(key, "0:") || stack.ItemID != itemID {
+			continue
+		}
+		if !now.IsZero() && !stack.ExpireAt.IsZero() && !now.Before(stack.ExpireAt.UTC()) {
 			continue
 		}
 		if stack.Count <= 0 {

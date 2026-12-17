@@ -172,7 +172,11 @@ func (s *Service) handleTownSetUserAreaWithCommit(session *gameSession, body []b
 		s.logTownSetUserAreaBlocked(session, request, "target_town_area_missing_from_runtime_pvf")
 		return nil
 	}
-	raidInstance, raidBattle, admitted, releaseRaid := s.lockCurrentAntonWaitingAreaScope(session, request.TownID, request.AreaID)
+	var verifiedRaidViewer currentRaidViewer
+	if fplan != nil && fplan.authenticated {
+		verifiedRaidViewer = fplan.viewer
+	}
+	raidInstance, raidBattle, admitted, releaseRaid := s.lockCurrentAntonWaitingAreaScopeWithViewer(session, request.TownID, request.AreaID, &verifiedRaidViewer)
 	if !admitted {
 		s.logTownSetUserAreaBlocked(session, request, "anton_waiting_area_requires_current_owned_raid_membership")
 		return nil
@@ -225,6 +229,10 @@ func (s *Service) handleTownSetUserAreaWithCommit(session *gameSession, body []b
 	}
 	if s.options.currentClientVersion == "official-24.9" && request.TownID == 50 && currentTown != 50 && !s.currentEpicRoadActivityAvailable() {
 		s.logTownSetUserAreaBlocked(session, request, "current_epic_road_activity_unavailable")
+		return nil
+	}
+	if currentTown != currentBastetOrdealTownID && s.currentBastetOrdealTownClosed(int64(request.TownID)) {
+		s.logTownSetUserAreaBlocked(session, request, "current_bastet_ordeal_activity_unavailable")
 		return nil
 	}
 	townCrossTownPortalRequest = request.LooksLikeTownCrossTownPortalSelection(currentTown)
@@ -321,12 +329,15 @@ func (s *Service) handleTownSetUserAreaWithCommit(session *gameSession, body []b
 		Value3:              request.Direction,
 		Value4:              byte(areaState),
 	}
+	var visibleRoster []onlinePlayerInfo
 	transitionRows := make([]currentSceneTransitionRow, 0, 1)
 	if s.onlinePlayers != nil {
 		// op24 名册只列**本频道**的同城同区玩家：跨频道角色不在本地客户端场景里，
 		// 列进去就等于把别的频道的人塞进本地画面（"10 线见到 121 线"）。
 		presenceChannelID := currentTownPresenceChannelID(session)
 		areaPlayers := s.onlinePlayers.GetAreaScopePlayers(request.TownID, request.AreaID, presenceChannelID, areaInstance, raidBattle)
+		areaPlayers = s.townProjectionRoster(onlinePlayerInfo{Session: session, CharacterID: session.selectedCharacterID, TownID: request.TownID, AreaID: request.AreaID, ChannelID: presenceChannelID, Instance: areaInstance, RaidBattleInstance: raidBattle, PositionX: selfRow.Value1, PositionY: selfRow.Value2}, areaPlayers)
+		visibleRoster = areaPlayers
 		sort.Slice(areaPlayers, func(i, j int) bool {
 			return areaPlayers[i].CharacterID < areaPlayers[j].CharacterID
 		})
@@ -418,13 +429,22 @@ func (s *Service) handleTownSetUserAreaWithCommit(session *gameSession, body []b
 	// Initial town bootstrap installs the completed-quest bitmap before op24.
 	// Ordinary town transitions need the same order because op24 constructs the
 	// destination scene; a later op356 cannot restore an omitted quest gate.
-	if _, err := s.sendCurrentPersistedClearQuestListIfCompleted(
-		ctx,
-		session,
-		repositories,
-		"current_exe_op36_after_op23_before_op24_seed_completed_quest_scene_state",
-	); err != nil {
-		return rollbackLocation(err)
+	// Intra-battlefield FiendWar grid steps stay within town 98 with no town
+	// quest gates, so skip the 30KB Quest.Load + zlib pass unless returning
+	// from a dungeon or entering from outside town 98.
+	skipFiendWarClearQuest := isCurrentFiendWarChannel(session) &&
+		!refreshQuestsAfterDungeonReturn &&
+		currentTown == int64(request.TownID) &&
+		s.currentFiendWarTownArea(request.TownID, request.AreaID)
+	if !skipFiendWarClearQuest {
+		if _, err := s.sendCurrentPersistedClearQuestListIfCompleted(
+			ctx,
+			session,
+			repositories,
+			"current_exe_op36_after_op23_before_op24_seed_completed_quest_scene_state",
+		); err != nil {
+			return rollbackLocation(err)
+		}
 	}
 	if request.TownID == 10 && request.AreaID == 4 {
 		if err := s.sendCurrentPVPDojoSkillsBeforeTransition(ctx, session, character); err != nil {
@@ -434,7 +454,7 @@ func (s *Service) handleTownSetUserAreaWithCommit(session *gameSession, body []b
 	if err := s.sendGameUpperRawClass(session, currentSceneTransitionMsgID, response, 0); err != nil {
 		return rollbackLocation(err)
 	}
-	finalRaidInstance, finalRaidBattle, finalAdmitted, releaseFinalRaid := s.lockCurrentAntonWaitingAreaScope(session, request.TownID, request.AreaID)
+	finalRaidInstance, finalRaidBattle, finalAdmitted, releaseFinalRaid := s.lockCurrentAntonWaitingAreaScopeWithViewer(session, request.TownID, request.AreaID, &verifiedRaidViewer)
 	if !finalAdmitted || finalRaidInstance != raidInstance || (raidBattle != "" && finalRaidBattle != raidBattle) {
 		releaseFinalRaid()
 		_ = rollbackLocation(nil)
@@ -507,7 +527,8 @@ func (s *Service) handleTownSetUserAreaWithCommit(session *gameSession, body []b
 		// removing the owner's old-area presence so every old peer receives the
 		// native close notification and stale visitors are detached.
 		s.closeCurrentExpertJobStoreSession(session, true)
-		finalRaidInstance, finalRaidBattle, finalAdmitted, releaseCommitRaid := s.lockCurrentAntonWaitingAreaScope(session, request.TownID, request.AreaID)
+		s.cleanupUpgradeRoomSession(session)
+		finalRaidInstance, finalRaidBattle, finalAdmitted, releaseCommitRaid := s.lockCurrentAntonWaitingAreaScopeWithViewer(session, request.TownID, request.AreaID, &verifiedRaidViewer)
 		if !finalAdmitted || finalRaidInstance != raidInstance || finalRaidBattle != raidBattle {
 			releaseCommitRaid()
 			_ = rollbackLocation(nil)
@@ -519,6 +540,7 @@ func (s *Service) handleTownSetUserAreaWithCommit(session *gameSession, body []b
 		// also removes that member from the current client's party manager.
 		_, oldOthers := s.onlinePlayers.LeaveArea(characterID)
 		// Enter new area.
+		playerInfo.visualOrdinary = s.ordinaryVisualTown(*playerInfo)
 		newOthers := s.onlinePlayers.EnterArea(playerInfo)
 		releaseCommitRaid()
 		if len(oldOthers) > 0 {
@@ -526,8 +548,9 @@ func (s *Service) handleTownSetUserAreaWithCommit(session *gameSession, body []b
 		}
 		newAreaOthers = append(newAreaOthers, newOthers...)
 		s.promoteResidentGameSession(session, characterID)
-		s.broadcastTownPlayerEnter(playerInfo, newOthers)
+		s.broadcastTownPlayerEnterRoster(playerInfo, newOthers, visibleRoster)
 		s.replayCurrentExpertJobStores(session, request.TownID, request.AreaID)
+		s.replayCurrentUpgradeRooms(session, request.TownID, request.AreaID)
 	}
 	// SET_USER_AREA rebuilds the current EXE's scene-owned party manager. Peer
 	// actor projections alone are not sufficient: whichever member crosses the

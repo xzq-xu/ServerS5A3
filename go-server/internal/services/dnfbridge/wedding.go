@@ -208,6 +208,10 @@ func (s *Service) handleCurrentWeddingRequest(session *gameSession, body []byte)
 		if x.Phase != wedding.Single || y.Phase != wedding.Single || int64(a.Level) < owner.Rules.MinimumLevel || int64(b.Level) < owner.Rules.MinimumLevel || a.AccountID == b.AccountID {
 			return fail(-1)
 		}
+		nowUnix := s.gameplayNow().Unix()
+		if x.CooldownUntil > nowUnix || y.CooldownUntil > nowUnix {
+			return s.sendCurrentWeddingEngageFailure(session, r, -6)
+		}
 		if e = wedding.Eligible(a, b, owner.Rules); e != nil {
 			return s.sendCurrentWeddingRequestHint(session, r, currentWeddingGenderHint(owner.Rules.GenderPolicy))
 		}
@@ -400,6 +404,11 @@ func (s *Service) sendCurrentWeddingInfoRecord(session *gameSession, c dnfrepo.C
 	if err != nil {
 		return err
 	}
+	if state, readErr := wedding.Read(c); readErr == nil {
+		if bound, ok := s.boundGameSessionCharacterSnapshot(session); ok && strconv.Itoa(int(bound.character)) == c.CharacterID {
+			s.setSessionKnownWeddingPhase(bound, state.Phase)
+		}
+	}
 	return s.sendGameUpperRawClass(session, currentWeddingInfoNotice, body, 0)
 }
 
@@ -526,6 +535,9 @@ func (s *Service) sendCurrentInitialWeddingState(session *gameSession) error {
 		return err
 	}
 	state, err = wedding.Read(c)
+	if err == nil {
+		s.setSessionKnownWeddingPhase(identity, state.Phase)
+	}
 	if err != nil || state.Phase != wedding.Married {
 		if err != nil {
 			return err

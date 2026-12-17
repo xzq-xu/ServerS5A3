@@ -65,7 +65,7 @@ func (s *Service) sendCurrentDungeonCardScrollStateLocked(session *gameSession, 
 }
 
 func (s *Service) sendCurrentDungeonCardLayoutLocked(session *gameSession, runtime *runtimeDungeonState, source string) error {
-	if session == nil || runtime == nil || session.dungeon.runtime != runtime || currentDungeonUsesDedicatedTowerResult(runtime) || currentSingleAntonUsesRaidRewards(runtime) {
+	if session == nil || runtime == nil || session.dungeon.runtime != runtime || currentDungeonUsesDedicatedTowerResult(runtime) || currentSingleAntonUsesRaidRewards(runtime) || currentDungeonDisablesClearReward(runtime) {
 		return nil
 	}
 	if !runtime.settlementCardScrollStateSent || runtime.settlementPhase < currentDungeonSettlementPhaseCardScrollStarted {
@@ -199,7 +199,7 @@ func (s *Service) handleDungeonSelectCard(session *gameSession, body []byte) err
 //
 // 线语义（厂商 `CardRewardCoordinator.cs:1073-1142` 已证）：**下标 = 牌位**（本仓就是
 // `request.ValueB`，见 `handleDungeonSelectCard`），**值 = 翻牌人的队伍槽位**，
-// `0xff` = 没人翻。`flipPartySlot` 因此是本会话在队伍名册里的下标（修复档），
+// `0xff` = 没人翻。`flipPartySlot` 因此是本会话在副本队伍中的固定槽位（修复档），
 // 回退档恒 0（= 改动前那个恒 0 值）。见 dungeon_party_card_flip_row_model.go。
 func currentDungeonSelectedCardSlots(
 	runtime *runtimeDungeonState,
@@ -466,6 +466,13 @@ func (s *Service) handleDungeonEplpCommand(session *gameSession, body []byte) er
 		session.dungeon.mu.Unlock()
 		return nil
 	}
+	if shouldRetrySameDungeon {
+		if err := s.currentBastetOrdealRetryRefusal(session, runtime.Dungeon.ID); err != nil {
+			session.dungeon.mu.Unlock()
+			s.sendCurrentBastetSystemNotice(session, formatBastetOrdealEntryBlockedNotice(err))
+			return nil
+		}
+	}
 	if currentDungeonUsesDedicatedTowerResult(runtime) {
 		// Tower rewards have their own durable receipt and result window. They
 		// never enter the ordinary op69/70/71 card handshake.
@@ -503,6 +510,45 @@ func (s *Service) handleDungeonEplpCommand(session *gameSession, body []byte) er
 			return err
 		}
 		return s.sendCurrentCompletedDungeonReturnToTown(session, runtime, transition, uint16(dnfenum.CmdPacketEplpCommand), "current_exe_op72_completed_tower_return_to_town")
+	}
+	if currentDungeonDisablesClearReward(runtime) {
+		if !completedDungeonSettlementExitReady(runtime, session.selectedCharacterID) ||
+			(!shouldReturnToTown && !shouldRetrySameDungeon && !shouldOpenOtherSelector) {
+			s.logGameEvent(session, "game-dungeon-card-exit-blocked",
+				"char_id", session.selectedCharacterID,
+				"dungeon_id", runtime.Dungeon.ID,
+				"request_value_a", request.ValueA,
+				"request_value_b", request.ValueB,
+				"reason", "disable_clear_reward_result_not_ready_or_action_not_allowed")
+			session.dungeon.mu.Unlock()
+			return nil
+		}
+		if (shouldRetrySameDungeon || shouldOpenOtherSelector) && !retryRequesterIsLeader {
+			session.dungeon.mu.Unlock()
+			return nil
+		}
+		if !runtime.settlementCardExitAckSent {
+			if err := s.sendGameUpperRawClass(session, uint16(dnfenum.CmdPacketEplpCommand), buildCurrentDungeonOp72SuccessBody(request.ValueA, request.ValueB), currentDungeonCardResponseClass); err != nil {
+				session.dungeon.mu.Unlock()
+				return err
+			}
+			runtime.settlementCardExitAckSent = true
+			runtime.advanceSettlementPhase(currentDungeonSettlementPhaseEnding)
+		}
+		session.dungeon.mu.Unlock()
+		if shouldRetrySameDungeon {
+			return s.retryCurrentCompletedDungeon(session, runtime, "current_exe_op72_completed_disable_clear_reward_retry")
+		}
+		if shouldOpenOtherSelector {
+			return s.selectOtherDungeonForCompletedParty(session, runtime)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), createWriteTimeout)
+		transition, err := s.prepareCurrentDungeonTownTransitionForSession(ctx, session, session.selectedCharacterID)
+		cancel()
+		if err != nil {
+			return err
+		}
+		return s.sendCurrentCompletedDungeonReturnToTown(session, runtime, transition, uint16(dnfenum.CmdPacketEplpCommand), "current_exe_op72_completed_disable_clear_reward_return_to_town")
 	}
 	if shouldReturnToTown && s.currentRaidCompletedMapTownReturnReady(session, runtime) {
 		response := buildCurrentDungeonOp72SuccessBody(request.ValueA, request.ValueB)
@@ -551,7 +597,7 @@ func (s *Service) handleDungeonEplpCommand(session *gameSession, body []byte) er
 			session,
 			runtime,
 			dungeonCardSideFree,
-			currentDungeonAutomaticCardIndex(session, runtime),
+			s.currentDungeonAutomaticCardIndex(session, runtime),
 			"current_exe_op72_auto_flip_free_row_before_action",
 		); err != nil {
 			s.logGameEvent(session, "game-dungeon-card-exit-auto-flip-blocked",
@@ -726,7 +772,7 @@ func (s *Service) armCurrentDungeonCardAutoFlipLocked(
 					session,
 					runtime,
 					dungeonCardSideFree,
-					currentDungeonAutomaticCardIndex(session, runtime),
+					s.currentDungeonAutomaticCardIndex(session, runtime),
 					"timequeue_auto_flip_free_row",
 				)
 				session.dungeon.mu.Unlock()
@@ -909,6 +955,18 @@ func (s *Service) retryCurrentCompletedDungeonWithNativeAdmission(session *gameS
 		enterReason = "pvf_luke_normal_sequence_next_dungeon"
 	}
 	request.DungeonID = uint32(enterDungeonID)
+	// Refuse while the completed run still owns the result page; a refusal
+	// after retirement would leave the client without a run or a town.
+	if bastetErr := s.currentBastetOrdealRetryRefusal(session, enterDungeonID); bastetErr != nil {
+		s.logGameEvent(session, "game-dungeon-card-exit-retry-blocked",
+			"char_id", characterID,
+			"dungeon_id", dungeonID,
+			"reason", "bastet_ordeal_entry_refused",
+			"source", source,
+			"error", bastetErr)
+		s.sendCurrentBastetSystemNotice(session, formatBastetOrdealEntryBlockedNotice(bastetErr))
+		return nil
+	}
 	// Readiness is asynchronous, but retiring/restoring completed runs is one
 	// synchronous transaction. Keep every completed owner intact while waiting;
 	// only the bound leader continuation may retire them and commit a new run.

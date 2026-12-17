@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	dnffame "longheng.io/server/internal/modules/dnf/fame"
 	"net"
 	"strconv"
 	"strings"
@@ -36,6 +37,7 @@ import (
 	"longheng.io/server/internal/modules/dnf/progression"
 	dnfpvp "longheng.io/server/internal/modules/dnf/pvp"
 	dnfquest "longheng.io/server/internal/modules/dnf/quest"
+	"longheng.io/server/internal/modules/dnf/raid"
 	"longheng.io/server/internal/modules/dnf/raid/fiendwar"
 	dnfrepo "longheng.io/server/internal/modules/dnf/repository"
 	"longheng.io/server/internal/modules/dnf/signupbenefits"
@@ -49,15 +51,33 @@ import (
 
 // Service 是 DNF 最新客户端 bridge 的生命周期组件。
 type Service struct {
-	secretShops           currentSecretShopCatalogState
-	battlePassCatalogMu   sync.Mutex
-	battlePassCatalog     *battlepass.Catalog
-	battlePassFingerprint string
-	guildPlacementCatalog *guildPlacementCatalog // guarded by guildDungeonCatalogMu
+	privateCombatCache privateCombatSnapshotCache
+	fameRulesMu        sync.Mutex
+	fameRules          dnffame.Rules
+	fameRulesLoaded    bool
+	famePartSetMu      sync.Mutex
+	famePartSetCache   map[uint32]int64
+	fameEnchantMu      sync.Mutex
+	fameEnchantCache   map[fameEnchantCacheKey]dnffame.EnchantStats
+	fameRankMu         sync.Mutex
+	fameRankSyncMu     sync.Mutex
+	fameLeaderboard    *dnffame.Leaderboard
+	fameWebSigner      *dnffame.TokenSigner
+	// Initialized under mu; tokens cover only background presence DB reads.
+	guildPresenceRefreshSem chan struct{}
+	secretShops             currentSecretShopCatalogState
+	battlePassCatalogMu     sync.Mutex
+	battlePassCatalog       *battlepass.Catalog
+	battlePassFingerprint   string
+	guildPlacementCatalog   *guildPlacementCatalog // guarded by guildDungeonCatalogMu
 	// Protected by mu; released only after session cleanup and event-loop stop.
 	accountEditAdmissions        map[*gameSession]map[string]bool
 	characterEditAdmissions      map[*gameSession]map[uint16]string
 	guildCreateMu                sync.Mutex
+	clientGuildRosterCache       clientGuildRosterCache
+	guildMutationGate            mutationStabilityGate
+	characterDeleteGate          mutationStabilityGate
+	characterRenameGate          mutationStabilityGate
 	activityRankService          *activityrank.Service
 	playerStatsQueries           gamePlayerStatsQueries
 	partyNativeAdmission         partyNativeConnectionAdmission
@@ -83,12 +103,18 @@ type Service struct {
 	guildMerchantPurchaseCatalog *dnfguild.MerchantPurchaseCatalog // guarded by guildDungeonCatalogMu
 	// Serializes warehouse ACKs and snapshots; never acquire while holding an
 	// actor reservation. A snapshot must not overtake its transfer's ACK.
-	guildCargoMu     sync.Mutex
-	fiendWarConfig   *fiendwar.FiendWarConfig // 由 initialEquipmentMu 保护，与固定PVF归档同寿命。
-	levelUpRewards   levelUpRewardRuntime
-	activityControls *onlineevent.Controls
-	logger           *slog.Logger
-	options          options
+	guildCargoMu                 sync.Mutex
+	fiendWarMerchantMu           sync.Mutex               // 仅串行化超时空动态商人购买，避免事务 I/O 持全局 raidMu。
+	fiendWarConfig               *fiendwar.FiendWarConfig // 由 initialEquipmentMu 保护，与固定PVF归档同寿命。
+	fiendWarRewardsArchive       *platformpvf.Archive
+	fiendWarRewards              *raid.AntonRewardConfiguration
+	fiendWarDepsValidatedArchive *platformpvf.Archive
+	fiendWarLandingArchive       *platformpvf.Archive
+	fiendWarLandingCoords        map[[2]int][2]int64
+	levelUpRewards               levelUpRewardRuntime
+	activityControls             *onlineevent.Controls
+	logger                       *slog.Logger
+	options                      options
 
 	mu                         sync.Mutex
 	broadcastNoticeMu          sync.Mutex
@@ -128,14 +154,19 @@ type Service struct {
 	pvpDailyCatalog             *dnfpvp.Catalog         // protected by initialEquipmentMu
 	pvpTotalCatalog             *dnfpvp.Catalog         // protected by initialEquipmentMu
 	pvpFatigueRules             *currentPVPFatigueRules // protected by initialEquipmentMu
+	visualConfig                townVisibilityFile
 	tradeMu                     sync.Mutex
 	itemTrades                  map[uint16]*onlineItemTrade
 	expertJobStoreMu            sync.Mutex
 	expertJobStoreOpMu          sync.Mutex
+	expertJobStoreNextID        uint64
 	expertJobStores             map[uint16]*currentExpertJobStore
 	expertJobVisitors           map[*gameSession]uint16
+	upgradeRoomMu               sync.Mutex
+	upgradeRooms                *upgradeRoomRegistry
 	raidMu                      sync.Mutex
 	raids                       map[uint32]*runtimeRaidState
+	raidKeyByMember             map[uint16]uint32 // protected by raidMu
 	currentRaidDisconnects      map[uint16]currentRaidDisconnectSeat
 	currentRaidRefreshRevision  uint64 // raidMu; orders snapshots before per-owner enqueue
 	// Protected by raidMu; bounds queued deadline cleanup to one worker per runtime.
@@ -201,17 +232,20 @@ type Service struct {
 	initialEquipmentArchive *platformpvf.Archive
 	// PVF archives are immutable for this Service. Activity visibility still
 	// checks its live switch on every request; resource validation runs once.
-	epicRoadValidationOnce  sync.Once
-	epicRoadValidationOK    bool
-	lukeVisibilityOnce      sync.Once
-	lukeVisibilityErr       error
-	fiendWarVisibilityOnce  sync.Once
-	fiendWarVisibilityErr   error
-	initialEquipmentByJob   map[byte][]initialEquipmentEntry
-	initialEquipmentLoadErr error
+	epicRoadValidationOnce     sync.Once
+	epicRoadValidationOK       bool
+	bastetOrdealValidationOnce sync.Once
+	bastetOrdealValidationOK   bool
+	lukeVisibilityOnce         sync.Once
+	lukeVisibilityErr          error
+	fiendWarVisibilityOnce     sync.Once
+	fiendWarVisibilityErr      error
+	initialEquipmentByJob      map[byte][]initialEquipmentEntry
+	initialEquipmentLoadErr    error
 	// dungeonRuleSource lets focused tests provide the exact approved PVF texts
 	// they exercise. Production leaves it nil and uses initialEquipmentArchive.
 	dungeonRuleSource         initialEquipmentTextSource
+	raidAdmissionRuleCache    raidAdmissionRuleCache
 	weeklyCatalogMu           sync.Mutex
 	weeklyCatalog             *onlineevent.WeeklyCatalog
 	ordinaryCatalogMu         sync.Mutex
@@ -269,6 +303,7 @@ type Service struct {
 	adventureGroupLoadErr     error
 	// lastOnlineCharacter 是账号级写序列点，见 account_last_online_character.go。
 	lastOnlineCharacter    lastOnlineCharacterState
+	hotkeyAccountLocks     [64]sync.Mutex
 	honorMu                sync.Mutex
 	honorTable             *dnfhonor.Tables
 	honorLoadErr           error
@@ -404,6 +439,9 @@ func (s *Service) Start(ctx context.Context) error {
 		ctx = context.Background()
 	}
 	if err := s.validateCurrentSceneActorRoute(); err != nil {
+		return err
+	}
+	if _, _, err := s.effectivePVFReadCacheBudget(); err != nil {
 		return err
 	}
 	if err := s.validateDprotoConfiguration(); err != nil {

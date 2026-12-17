@@ -78,6 +78,10 @@ type Request struct {
 	// 10007484 她的心意）。为零 = 逐字节回到改动前的元数据判据。
 	// 见 inventory/use_upgrad_buff.go 与 dnfbridge/stackable_use_provenance_pvf.go。
 	StackableUseProvenanceResolver StackableUseProvenanceResolver
+	// TrainingRoomConsumablePreserve 由 dnfbridge 在确认当前角色已落位在活动中的
+	// 风振修炼道场（dungeon 5000 + map 36250）且当前命令为 op44 时置真。
+	// 领域层仅对运行时 PVF 确证无经济/持久副作用的战斗消耗品跳过扣减。
+	TrainingRoomConsumablePreserve bool
 	DamageFontResolver             DamageFontResolver
 	DamageFontNow                  time.Time
 	RepairCostResolver             RepairCostResolver
@@ -678,7 +682,10 @@ type StackableUseProvenanceResolution struct {
 	PVFPath       string
 	StackableType string
 	ActionType    string
-	Found         bool
+	// TrainingRoomConsumableDisallowed 为真表示运行时 PVF 检出非战斗持久/经济
+	// 副作用段或文档不可校验，修炼场免扣分支必须 fail-closed 退回正常扣减。
+	TrainingRoomConsumableDisallowed bool
+	Found                            bool
 }
 
 // StackableUseProvenanceResolver resolves one candidate op44/op251 source item
@@ -897,12 +904,26 @@ type EquipmentUpgradeNotice struct {
 	Body      []byte
 }
 
-type Result struct {
-	AccountCargoMove       *AccountCargoMoveProjection
-	EquipmentUpgradeNotice *EquipmentUpgradeNotice
+// EquipmentUpgradeOutcome 描述一次已提交的强化/增幅结果，供强化直播间广播 C0/512
+// 以及称号簿强化/增幅成就（[amplify item]）进度推进。
+type EquipmentUpgradeOutcome struct {
+	Mode       string
+	ItemID     uint32
+	OldLevel   byte
+	NewLevel   byte
+	Succeeded  bool
+	Destroyed  bool
+	FromTicket bool
+}
 
-	ItemUsageChanged      bool // committed with source consumption; bridge refreshes after ACK/slots
-	ExperienceBuffChanged bool // persisted potion effect; native icon follows ACK/slots
+type Result struct {
+	AccountCargoMove        *AccountCargoMoveProjection
+	EquipmentUpgradeNotice  *EquipmentUpgradeNotice
+	EquipmentUpgradeOutcome *EquipmentUpgradeOutcome
+
+	ItemUsageChanged      bool   // committed with source consumption; bridge refreshes after ACK/slots
+	UpgradePotionItemID   uint32 // the native use ACK may have displayed this source
+	ExperienceBuffChanged bool   // persisted potion effect; native icon follows ACK/slots
 	EquipmentMoveFact     *EquipmentMoveFact
 	Decision              Decision
 	Handled               bool

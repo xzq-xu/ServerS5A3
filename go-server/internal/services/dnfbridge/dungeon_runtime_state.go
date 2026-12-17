@@ -351,7 +351,7 @@ func (s *Service) preloadDungeonWorldMap(ctx context.Context) error {
 		}
 	}
 	var table *worldmap.Table
-	if s.options.lowMemory {
+	if s.options.mapDefinitionCache || s.options.lowMemory {
 		table, err = worldmap.LoadSourceCached(ctx, archive, mapOptions, worldmap.DefaultMapCacheOptions())
 	} else {
 		table, err = worldmap.LoadSource(ctx, archive, mapOptions)
@@ -366,6 +366,9 @@ func (s *Service) preloadDungeonWorldMap(ctx context.Context) error {
 	monsterTable, err := newPVFDungeonMonsterCatalog(archive)
 	if err != nil {
 		return fmt.Errorf("preload dungeon monster table: %w", err)
+	}
+	if sharedDrops, dropErr := s.currentPVFItemCatalog(); dropErr == nil && sharedDrops != nil {
+		monsterTable.SetSharedDropCatalog(sharedDrops)
 	}
 	aiCharacterTable, err := newPVFDungeonAICharacterCatalog(archive)
 	if err != nil {
@@ -415,7 +418,7 @@ func (s *Service) preloadDungeonWorldMap(ctx context.Context) error {
 			"elapsed_ms", time.Since(started).Milliseconds(), "error", warmErr)
 	}
 
-	if s.options.mapDefinitionCache && !s.options.lowMemory {
+	if (s.options.mapDefinitionCache || s.options.lowMemory) && !table.MapCacheSnapshot().Enabled {
 		if err := table.EnableMapCache(archive, worldmap.DefaultMapCacheOptions()); err != nil {
 			return fmt.Errorf("准备地图按需缓存失败: %w", err)
 		}
@@ -589,6 +592,9 @@ func (s *Service) prepareDungeonRuntimePlanned(
 	if err := s.validateCurrentLukeNormalThroneEntry(ctx, session, dungeon); err != nil {
 		return nil, worldmap.DungeonRoomScene{}, err
 	}
+	if err := s.validateCurrentBastetOrdealEntry(ctx, session, dungeon); err != nil {
+		return nil, worldmap.DungeonRoomScene{}, err
+	}
 	character, err := s.dungeonCharacter(ctx, session.selectedCharacterID, session)
 	if err != nil {
 		return nil, worldmap.DungeonRoomScene{}, err
@@ -705,6 +711,20 @@ func (s *Service) prepareDungeonRuntimePlanned(
 		"story_experience_rate_percent", storyExperience.RatePercent,
 		"quest_record_found", questRecordFound,
 		"body_source", "runtime_pvf_quest_connection_and_persisted_quest_state")
+	var bastetBalancedMaps map[worldmap.RoomCoordinate]int64
+	if partyPlan == nil && dnfdungeon.IsBastetOrdealRepeatableDungeonID(dungeon.ID) && s.currentBastetOrdealActivityAvailable() {
+		var balancedOK bool
+		bastetBalancedMaps, balancedOK, err = buildBastetOrdealBalancedRoomMaps(dungeon, mazeIndex, s.chooseDungeonIndex)
+		if err != nil {
+			return nil, worldmap.DungeonRoomScene{}, fmt.Errorf("build bastet balanced room maps: %w", err)
+		}
+		if balancedOK {
+			s.logGameEvent(session, "game-bastet-balanced-maze-assigned",
+				"dungeon_id", dungeon.ID,
+				"maze_index", mazeIndex,
+				"assigned_rooms", len(bastetBalancedMaps))
+		}
+	}
 	chooser := func(choice worldmap.DungeonMapChoice) (int64, error) {
 		if partyPlan != nil {
 			mapID, ok := partyPlan.maps[choice.Coordinate]
@@ -717,6 +737,13 @@ func (s *Service) prepareDungeonRuntimePlanned(
 				}
 			}
 			return 0, fmt.Errorf("party leader map %d is not a candidate for room %s", mapID, choice.Coordinate)
+		}
+		if wantMapID, ok := bastetBalancedMaps[choice.Coordinate]; ok {
+			for _, candidate := range choice.Candidates {
+				if candidate.ID == wantMapID {
+					return wantMapID, nil
+				}
+			}
 		}
 		index, chooseErr := s.chooseDungeonIndex(len(choice.Candidates))
 		if chooseErr != nil {
@@ -1050,6 +1077,7 @@ func (s *Service) commitDungeonRuntimeWithPetClock(session *gameSession, runtime
 	defer func() {
 		session.dungeon.mu.Unlock()
 		if runtimeCommitted {
+			synchronizeDungeonEntryTownFence(session)
 			setLauncherDiagnosticReasonCode(session, "")
 		}
 		if petClockCommitted {
@@ -1107,7 +1135,7 @@ func (s *Service) commitDungeonRuntimeWithPetClock(session *gameSession, runtime
 	runtime.lifecycleToken = session.dungeon.runToken
 	runtime.ridableReportChannelID = session.channel.ID
 	runtime.ridableReportChannelType = session.channel.Type
-	session.dungeon.runtime = runtime
+	setSessionDungeonRuntimeLocked(session, runtime)
 	setCurrentAikenSupportTitleProjection(session, runtime)
 	// 阶段二：同一队伍的成员进图时解析到同一个实例键（队伍+副本+迷宫+房间+地图+种子）
 	// 就接入同一个共享实例；单人/无队伍/房间对不上时返回 nil，per-session 路径不变。

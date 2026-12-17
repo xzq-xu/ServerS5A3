@@ -118,6 +118,12 @@ func (s *Service) handleAlignedGameCommand(session *gameSession, cmd byte, typ u
 	// 当前 EXE：主线券 169 / 按等级券 179 / 一次觉醒券 118，均走 op515。
 	if typ == uint16(dnfenum.CmdPacketUseStackableAction) {
 		if cmd == byte(dnfenum.GameCmdCommand) {
+			if handled, err := s.handleCurrentStoryBookUse(session, body); handled || err != nil {
+				return handled, err
+			}
+			if handled, err := s.handleCurrentGoldenGrowthCapsuleUse(session, body); handled || err != nil {
+				return handled, err
+			}
 			if handled, err := s.handleGuildAuraTicketAction(session, body); handled || err != nil {
 				return handled, err
 			}
@@ -135,6 +141,9 @@ func (s *Service) handleAlignedGameCommand(session *gameSession, cmd byte, typ u
 			return handled, err
 		}
 		if handled, err := s.handleCurrentGuildMileageItem(session, body); handled || err != nil {
+			return handled, err
+		}
+		if handled, err := s.handleCurrentMileageItem(session, body); handled || err != nil {
 			return handled, err
 		}
 		if handled, err := s.handleCurrentDimensionGateExtraTicketUse(session, body); handled || err != nil {
@@ -632,6 +641,8 @@ func (s *Service) handleAlignedGameCommand(session *gameSession, cmd byte, typ u
 		}
 	}
 	raidEntryCostInventoryBefore := s.captureRuntimeRaidEntryCostInventoryBeforeCommand(session, typ)
+	trainingRoomConsumablePreserve := typ == uint16(dnfenum.CmdPacketUseStackable) &&
+		s.currentSessionInCommittedTrainingRoom(session, accountID)
 	session.party.mu.Lock()
 	result, ok, err := gameAlignedRegistry.Route(context.Background(), alignedcmd.Request{
 		Command:                      cmd,
@@ -669,7 +680,8 @@ func (s *Service) handleAlignedGameCommand(session *gameSession, cmd byte, typ u
 		PremiumContractResolver:      premiumContractResolver,
 		// op44/op251 的可用性判据改读运行时 PVF（为零 = 回到库存元数据判据，
 		// 解析器装载失败时这里就是 nil 并已记事件）。见 stackable_use_provenance_pvf.go。
-		StackableUseProvenanceResolver: s.alignedStackableUseProvenanceResolverForCommand(dnfenum.CmdPacket(typ)),
+		StackableUseProvenanceResolver: s.alignedStackableUseProvenanceResolverForUse(dnfenum.CmdPacket(typ), trainingRoomConsumablePreserve),
+		TrainingRoomConsumablePreserve: trainingRoomConsumablePreserve,
 		ItemUsageResolver:              s.alignedItemUsageResolverForCommand(dnfenum.CmdPacket(typ)),
 		ItemUsageNow:                   s.gameplayNow(),
 		DamageFontResolver:             damageFontResolver,
@@ -1038,6 +1050,8 @@ func (s *Service) sendAlignedUpperResponses(session *gameSession, result aligned
 	if err := s.broadcastCurrentEquipmentUpgradeNotice(session, result.EquipmentUpgradeNotice); err != nil {
 		return err
 	}
+	s.notifyUpgradeRoomUpgradeResult(session, result.EquipmentUpgradeOutcome)
+	s.advanceUpgradeTitleBookAchievements(session, result.EquipmentUpgradeOutcome)
 
 	for listType := range authoritativeLists {
 		if handledLists[listType] {
@@ -1069,8 +1083,8 @@ func (s *Service) sendAlignedUpperResponses(session *gameSession, result aligned
 			return err
 		}
 	}
-	if result.ExperienceBuffChanged {
-		if err := s.sendCurrentExperiencePotionEffects(session); err != nil {
+	if result.ExperienceBuffChanged || result.UpgradePotionItemID != 0 {
+		if err := s.sendCurrentPotionEffects(session, result.UpgradePotionItemID); err != nil {
 			return err
 		}
 	}

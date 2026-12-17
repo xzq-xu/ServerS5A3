@@ -50,6 +50,7 @@ var (
 	ErrRepairCostInvalid             = errors.New("repair cost evidence is invalid")
 	ErrDeleteRequiresEquipmentOwner  = errors.New("equipment delete requires a typed equipment owner and proven ACK")
 	ErrPetInventoryOwnerRequired     = errors.New("pet inventory mutation requires a typed pet owner")
+	ErrPetEquippedCannotDelete       = errors.New("equipped pet cannot be deleted")
 	ErrUseStackableContractRequired  = errors.New("use stackable requires PVF-proven [waste] provenance and stable item identity")
 	ErrInventoryTransactionRequired  = errors.New("inventory mutation requires a character item transaction")
 	ErrCharacterAssetTxnRequired     = errors.New("inventory mutation requires a character asset transaction")
@@ -316,7 +317,10 @@ type UseStackableResult struct {
 	// UnlimitedUse 为真表示这次命中的是 `[unlimited waste]` 族：PVF 明确"使用后不会
 	// 被消耗"，所以只回成功 ACK、**不扣源道具数量**（见 use_limited_waste.go）。
 	// 零值 false = 既有行为（扣 1 件）。
-	UnlimitedUse            bool
+	UnlimitedUse bool
+	// TrainingRoomPreserved 为真表示本次使用发生在已提交的风振修炼道场内，
+	// 经运行时 PVF 确证无持久/经济副作用的战斗消耗品保留原数量不扣库。
+	TrainingRoomPreserved   bool
 	PVFPath                 string
 	StackableType           string
 	PremiumActivated        bool
@@ -435,6 +439,9 @@ func (o *Owner) Delete(ctx context.Context, cmd Command) (DeleteResult, error) {
 	mutations := deleteMutations(cmd)
 	if len(mutations) == 0 {
 		return DeleteResult{}, ErrSlotNotFound
+	}
+	if cmd.SourceListType == listTypePet {
+		return o.deletePetInventory(ctx, characterID, mutations)
 	}
 	usesAccountShared := false
 	for _, mutation := range mutations {
@@ -580,6 +587,177 @@ func (o *Owner) Delete(ctx context.Context, cmd Command) (DeleteResult, error) {
 	}
 	result.Changed = true
 	return result, nil
+}
+
+func (o *Owner) deletePetInventory(ctx context.Context, characterID string, mutations []deleteMutation) (DeleteResult, error) {
+	if o.petItems == nil || o.pets == nil {
+		return DeleteResult{}, ErrPetInventoryOwnerRequired
+	}
+	var result DeleteResult
+	err := o.petItems.WithinCharacterPets(ctx, characterID, func(inventoryRepo dnfrepo.InventoryRepository, equipmentRepo dnfrepo.EquipmentRepository, petRepo dnfrepo.PetRepository) error {
+		record, ok, err := inventoryRepo.Load(ctx, characterID)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return ErrInventoryNotFound
+		}
+		record = dnfrepo.CloneInventory(record)
+		record.CharacterID = characterID
+		if record.Slots == nil {
+			record.Slots = make(map[string]dnfrepo.ItemStack)
+		}
+
+		var equipmentRecord dnfrepo.EquipmentRecord
+		if equipmentRepo != nil {
+			if loadedEq, eqFound, eqErr := equipmentRepo.Load(ctx, characterID); eqErr != nil {
+				return eqErr
+			} else if eqFound {
+				equipmentRecord = loadedEq
+			}
+		}
+		wornPetSerial := int64(0)
+		if worn, wornFound := equipmentRecord.Entries[strconv.Itoa(int(currentPetWornEquipmentSlot))]; wornFound && worn.ItemID > 0 {
+			wornPetSerial = petDeleteExtraSerial(worn.Extra)
+		}
+
+		petRecord, petFound, err := petRepo.Load(ctx, characterID)
+		if err != nil {
+			return err
+		}
+		if petFound {
+			petRecord = dnfrepo.ClonePet(petRecord)
+			petRecord.CharacterID = characterID
+			if petRecord.Entries == nil {
+				petRecord.Entries = make(map[string]dnfrepo.PetEntry)
+			}
+		}
+
+		changedSlots := false
+		changedPets := false
+		local := DeleteResult{CharacterID: characterID, Removed: make([]DeletedItem, 0, len(mutations))}
+		for _, mutation := range mutations {
+			seg := petInventorySlotSegment(mutation.slotIndex)
+			if seg == 0 {
+				return fmt.Errorf("%w: list=%d slot=%d", ErrSlotNotFound, mutation.listType, mutation.slotIndex)
+			}
+			key := slotKey(listTypePet, mutation.slotIndex)
+			stack, exists := record.Slots[key]
+			if !exists {
+				return fmt.Errorf("%w: list=%d slot=%d", ErrSlotNotFound, listTypePet, mutation.slotIndex)
+			}
+			if isEquipmentLocked(stack) {
+				return fmt.Errorf("%w: list=%d slot=%d", ErrItemLocked, listTypePet, mutation.slotIndex)
+			}
+			if mutation.itemID != 0 && stack.ItemID != int64(mutation.itemID) {
+				return fmt.Errorf("%w: list=%d slot=%d want=%d got=%d", ErrItemMismatch, listTypePet, mutation.slotIndex, mutation.itemID, stack.ItemID)
+			}
+
+			if seg == petInventorySegmentCreature {
+				serial := petDeleteExtraSerial(stack.Extra)
+				if serial > 0 && wornPetSerial > 0 && serial == wornPetSerial {
+					return fmt.Errorf("%w: list=%d slot=%d serial=%d", ErrPetEquippedCannotDelete, listTypePet, mutation.slotIndex, serial)
+				}
+				if petFound {
+					matchedKey := findPetEntryKeyForDelete(petRecord, serial, mutation.slotIndex, stack.ItemID)
+					if matchedKey != "" {
+						if strings.TrimSpace(petRecord.EquippedKey) != "" && petRecord.EquippedKey == matchedKey {
+							return fmt.Errorf("%w: list=%d slot=%d pet=%s", ErrPetEquippedCannotDelete, listTypePet, mutation.slotIndex, matchedKey)
+						}
+						delete(petRecord.Entries, matchedKey)
+						changedPets = true
+					}
+				}
+			}
+
+			applied := normalizeDeleteCount(stack.Count, mutation.count)
+			remaining := stack.Count - applied
+			if remaining <= 0 {
+				delete(record.Slots, key)
+				remaining = 0
+			} else {
+				stack.Count = remaining
+				record.Slots[key] = stack
+			}
+			changedSlots = true
+			local.Removed = append(local.Removed, DeletedItem{
+				ListType:       listTypePet,
+				SlotIndex:      mutation.slotIndex,
+				ItemID:         stack.ItemID,
+				RequestedCount: mutation.count,
+				AppliedCount:   applied,
+				RemainingCount: remaining,
+			})
+		}
+
+		if !changedSlots {
+			result = local
+			return nil
+		}
+		now := time.Now()
+		record.UpdatedAt = now
+		if err := dnfrepo.SaveInventoryFields(ctx, inventoryRepo, record, dnfrepo.InventoryFieldSlots); err != nil {
+			return err
+		}
+		if changedPets {
+			petRecord.UpdatedAt = now
+			if err := dnfrepo.SavePetFields(ctx, petRepo, petRecord, dnfrepo.PetFieldEntries); err != nil {
+				return err
+			}
+		}
+		local.Changed = true
+		result = local
+		return nil
+	})
+	return result, err
+}
+
+func petDeleteExtraSerial(extra map[string]string) int64 {
+	for _, key := range []string{
+		"creature_serial_or_handle",
+		"creature_key",
+		"creature_serial",
+		"pet_serial",
+		"serial",
+		"handle",
+		"instance_value",
+		"item_uid",
+	} {
+		raw := strings.TrimSpace(extra[key])
+		if raw == "" {
+			continue
+		}
+		if v, err := strconv.ParseInt(raw, 0, 64); err == nil && v > 0 {
+			return v
+		}
+	}
+	return 0
+}
+
+func findPetEntryKeyForDelete(record dnfrepo.PetRecord, serial int64, slot int16, itemID int64) string {
+	if serial > 0 {
+		direct := strconv.FormatInt(serial, 10)
+		if entry, ok := record.Entries[direct]; ok && (entry.ItemID == 0 || entry.ItemID == itemID) {
+			return direct
+		}
+		for key, entry := range record.Entries {
+			if entry.CreatureKey != 0 && int64(entry.CreatureKey) == serial {
+				return key
+			}
+			if parsed, err := strconv.ParseInt(strings.TrimSpace(entry.PetKey), 0, 64); err == nil && parsed == serial {
+				return key
+			}
+			if extraSerial := petDeleteExtraSerial(entry.Extra); extraSerial == serial {
+				return key
+			}
+		}
+	}
+	for key, entry := range record.Entries {
+		if entry.SourceListType == listTypePet && entry.SourceSlotIndex == slot && entry.ItemID == itemID {
+			return key
+		}
+	}
+	return ""
 }
 
 // Sell 校验出售价格证据并扣减物品。
@@ -1639,9 +1817,13 @@ func (o *Owner) Upgrade(ctx context.Context, cmd Command) (UpgradeResult, error)
 	if successWeight <= 0 && !cmd.UpgradePolicyRequired {
 		successWeight = currentUpgradeSuccessBase // backward compat: guaranteed success
 	}
-	successWeight = min(currentUpgradeSuccessBase, max(0, successWeight+equippedBonus.AddWeight))
-	successWeight = int(int64(successWeight) * int64(10000+equippedBonus.CompoundRate) / 10000)
-	successWeight = min(currentUpgradeSuccessBase, successWeight)
+	// 穿戴强化宠物/称号（赫尔德、一决胜负、凯丽的最爱等）：
+	// PVF [increase upgrade compound rate]（万分比 100=1%）与 [upgrade prob increase]（十万分比）
+	// 均为加算，直接叠加到基础成功率上并封顶 100000，再乘算便携器与药水 Buff。
+	if successWeight > 0 {
+		equippedAddWeight := int64(equippedBonus.AddWeight) + int64(equippedBonus.CompoundRate)*10
+		successWeight = int(min(int64(currentUpgradeSuccessBase), max(int64(0), int64(successWeight)+equippedAddWeight)))
+	}
 	// 十万分比**乘算**加成（厂商 `CalculateFinalSuccessWeight` 的 multiplier 分支）：
 	// 便携消耗品 `[action type]` 第 3 参数（真档只出现在「成功之兆强化器/增幅器」
 	// = 30000 ⇒ ×1.3）。结果封顶 100000 = 必定成功，因此不会与失败惩罚档错位。
@@ -2523,7 +2705,7 @@ func (o *Owner) UseStackable(ctx context.Context, cmd Command, premiumResolver a
 		// 经验 / 成功率 buff 药水要同时改"背包（扣药水）"与"角色（记 buff）"，
 		// 所以这一族走角色资产事务：药水被扣掉与 buff 被记上要么一起成立、
 		// 要么一起不成立。其它消耗品保持既有事务口径（逐字节不变）。
-		if cmd.UseItemUsage != nil || cmd.UseExperienceBuff != nil || (cmd.UseUpgradeBuff != nil && o.assets != nil) {
+		if cmd.UseItemUsage != nil || cmd.UseExperienceBuff != nil || cmd.UseUpgradeBuff != nil {
 			wrap = o.withinCharacterAssetTransaction
 		}
 		err := wrap(ctx, characterID, func(txOwner *Owner) error {
@@ -2560,7 +2742,7 @@ func (o *Owner) UseStackable(ctx context.Context, cmd Command, premiumResolver a
 			stack.ItemID,
 		)
 	}
-	pvfPath, stackableType, ok := stackableUseProvenance(stack, cmd.StackableUseProvenanceResolver)
+	provenance, ok := stackableUseProvenanceDetail(stack, cmd.StackableUseProvenanceResolver)
 	if !ok {
 		return UseStackableResult{}, fmt.Errorf(
 			"%w: list=%d slot=%d item=%d",
@@ -2570,6 +2752,8 @@ func (o *Owner) UseStackable(ctx context.Context, cmd Command, premiumResolver a
 			stack.ItemID,
 		)
 	}
+	pvfPath := provenance.pvfPath
+	stackableType := provenance.stackableType
 	if err := o.recordItemUse(ctx, cmd, characterID, stack.ItemID); err != nil {
 		return UseStackableResult{}, err
 	}
@@ -2580,10 +2764,11 @@ func (o *Owner) UseStackable(ctx context.Context, cmd Command, premiumResolver a
 	}
 	reviveCoinConsumable := dnfrevivecoin.IsConsumable(stack)
 
-	// `[unlimited waste]` 族在 PVF 里明确"使用后不会被消耗"（证据见
-	// use_limited_waste.go），所以这一族只回与 `[waste]` 同形的成功 ACK，
+	// `[unlimited waste]` 族与风振修炼道场战斗消耗品只回与 `[waste]` 同形的成功 ACK，
 	// **不扣数、不写库**：随后那条 op14 行刷新读到的仍是原数量。
-	skipSourceConsumption := stackableTypeSkipsSourceConsumption(stackableType)
+	unlimitedUse := stackableTypeSkipsSourceConsumption(stackableType)
+	trainingRoomPreserved := !unlimitedUse && trainingRoomSkipsSourceConsumption(cmd, stack, provenance, reviveCoinConsumable)
+	skipSourceConsumption := unlimitedUse || trainingRoomPreserved
 	previousCount := stack.Count
 	remaining := stack.Count
 	if !skipSourceConsumption {
@@ -2631,7 +2816,11 @@ func (o *Owner) UseStackable(ctx context.Context, cmd Command, premiumResolver a
 			return UseStackableResult{}, fmt.Errorf("%w: character=%s", ErrWalletTxnRequired, characterID)
 		}
 		character = dnfrepo.CloneCharacter(character)
-		until, bonus, recorded := recordUpgradeRateBuff(&character, *cmd.UseUpgradeBuff, stack.ItemID, time.Now().UTC())
+		now := cmd.ItemUsageNow
+		if now.IsZero() {
+			now = time.Now()
+		}
+		until, bonus, recorded := recordUpgradeRateBuff(&character, *cmd.UseUpgradeBuff, stack.ItemID, now)
 		if recorded {
 			character.UpdatedAt = time.Now()
 			if err := dnfrepo.SaveCharacterFields(ctx, o.characters, character, dnfrepo.CharacterFieldStats); err != nil {
@@ -2652,7 +2841,8 @@ func (o *Owner) UseStackable(ctx context.Context, cmd Command, premiumResolver a
 		Changed:                 !skipSourceConsumption,
 		ItemUsageChanged:        cmd.UseItemUsage != nil,
 		ExperienceBuffChanged:   cmd.UseExperienceBuff != nil,
-		UnlimitedUse:            skipSourceConsumption,
+		UnlimitedUse:            unlimitedUse,
+		TrainingRoomPreserved:   trainingRoomPreserved,
 		PVFPath:                 pvfPath,
 		StackableType:           stackableType,
 		ReviveCoinWalletUpdated: reviveCoinConsumable,
@@ -3137,6 +3327,11 @@ func upgradeGoldCostOf(stack dnfrepo.ItemStack, mode string, oldLevel byte) int6
 	)
 }
 
+// UpgradeLevelOfStack 返回道具堆叠当前的强化/增幅等级（0..31），供外部只读投影复用。
+func UpgradeLevelOfStack(stack dnfrepo.ItemStack) byte {
+	return upgradeLevelOf(stack)
+}
+
 func upgradeLevelOf(stack dnfrepo.ItemStack) byte {
 	packed := packedUpgradeAttrOf(stack)
 	if packed != 0 {
@@ -3272,6 +3467,9 @@ func deleteMutations(cmd Command) []deleteMutation {
 func checkDeleteListType(listType byte) error {
 	if listType == listTypeEquipment {
 		return fmt.Errorf("%w: %d", ErrDeleteRequiresEquipmentOwner, listType)
+	}
+	if listType == listTypePet {
+		return nil
 	}
 	return checkInventoryRemovalListType(listType)
 }

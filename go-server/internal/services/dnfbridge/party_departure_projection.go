@@ -20,6 +20,44 @@ func (s *Service) sendRuntimePartyDeparture(receiver *gameSession, previous alig
 		return nil
 	}
 	current := s.currentPartyRetirementGuard(receiver, nil)
+	sent, err := s.sendLocalPartyDeparture(identity, previous, current)
+	if err != nil || !sent {
+		return err
+	}
+	if s.onlinePlayers == nil {
+		return nil
+	}
+	for _, peer := range s.onlinePlayers.PeersInSameArea(identity.character) {
+		peerIdentity, bound := s.boundGameSessionCharacterSnapshot(peer.Session)
+		if !bound {
+			continue
+		}
+		guard := func() bool { return current() && s.boundGameSessionCharacterCurrent(peerIdentity) }
+		owner := currentClientSelectedChannel(peer.Session)
+		body := s.buildCurrentPartyDepartureBody(identity.character, owner)
+		if peer.Session.events != nil && peer.Session.events.loop != nil {
+			peer := peer
+			s.queueTownPeerDelivery(peer, "town_party_departure_peer_op9", guard, func() error {
+				_, err := s.sendRetiredPartyPacket(peer.Session, 9, body, nil, guard, false)
+				return err
+			})
+			continue
+		}
+		if _, err := s.sendRetiredPartyPacket(peer.Session, 9, body, nil, guard, false); err != nil {
+			s.logGameEvent(peer.Session, "game-party-departure-peer-failed",
+				"actor_char_id", identity.character,
+				"peer_char_id", peer.CharacterID,
+				"error", err)
+			continue
+		}
+	}
+	return nil
+}
+
+// Only the departing client owns these records. Raid departure must finish
+// this sequence before ACK665, then publish the normal observer updates.
+func (s *Service) sendLocalPartyDeparture(identity boundGameSessionCharacter, previous alignedcmd.PartyState, current func() bool) (bool, error) {
+	receiver := identity.session
 	members := runtimePartyMembers(previous)
 	// The native slot setter clears each former member's actor->party pointer.
 	// A peer's empty record therefore also detaches the local actor. If that
@@ -43,27 +81,9 @@ func (s *Service) sendRuntimePartyDeparture(receiver *gameSession, previous alig
 			}
 			sent, err := s.sendRetiredPartyPacket(receiver, 9, s.buildCurrentPartyDepartureBody(id, owner), nil, current, false)
 			if err != nil || !sent {
-				return err
+				return false, err
 			}
 		}
 	}
-	_, err := s.sendRetiredPartyPacket(receiver, 0x99, runtimePartyRealtimeInfoBody(alignedcmd.PartyState{}), nil, current, false)
-	if err != nil {
-		return err
-	}
-	if s.onlinePlayers == nil {
-		return nil
-	}
-	for _, peer := range s.onlinePlayers.PeersInSameArea(identity.character) {
-		peerIdentity, bound := s.boundGameSessionCharacterSnapshot(peer.Session)
-		if !bound {
-			continue
-		}
-		guard := func() bool { return current() && s.boundGameSessionCharacterCurrent(peerIdentity) }
-		owner := currentClientSelectedChannel(peer.Session)
-		if _, err := s.sendRetiredPartyPacket(peer.Session, 9, s.buildCurrentPartyDepartureBody(identity.character, owner), nil, guard, false); err != nil {
-			return err
-		}
-	}
-	return nil
+	return s.sendRetiredPartyPacket(receiver, 0x99, runtimePartyRealtimeInfoBody(alignedcmd.PartyState{}), nil, current, false)
 }

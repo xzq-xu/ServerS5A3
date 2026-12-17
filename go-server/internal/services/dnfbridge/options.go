@@ -174,6 +174,7 @@ type options struct {
 	packetLogEnabled         bool
 	goldDiagnosticCharID     int
 	mileageShopEnabled       bool
+	bastetOrdealEnabled      bool
 	packetLogPath            string
 	accountID                string
 	accountPrefix            string
@@ -658,10 +659,15 @@ type options struct {
 	epicPiecePush epicPiecePushMode
 
 	// 远程部署用的公网账号 API（启动器注册/登录 + 按来源 IP 绑定账号）。
-	accountAPIListen   string
-	accountAPIDSN      string
-	accountAPITable    string
-	accountAPIRegister bool
+	fameWebBaseURL           string
+	fameWebSecret            string
+	webviewPublicListen      string
+	accountAPIListen         string
+	diagUDPEchoPort          int
+	diagUDPReservedAddresses []string
+	accountAPIDSN            string
+	accountAPITable          string
+	accountAPIRegister       bool
 	// accountAPILoginToken 控制登录时是否签发启动器令牌（账号绑定用）。
 	// 置 0 时登录不返回令牌，所有启动器都会退回固定的兼容串 + 按来源 IP 绑定，
 	// 用于客户端不接受改后 outer token 时的即时回退，无需重新分发登陆器。
@@ -734,11 +740,18 @@ type options struct {
 	verboseDiagnosticsEnvRaw   string
 	verboseDiagnosticsEnvBad   bool
 
-	partyUDPSocketBufferBytes       int
-	partyUDPSocketBufferEnvRaw      string
-	partyUDPSocketBufferEnvBad      bool
+	partyUDPSocketBufferBytes  int
+	partyUDPSocketBufferEnvRaw string
+	partyUDPSocketBufferEnvBad bool
+
+	pvfTextCacheBytes               int64
+	pvfChunkCacheBytes              int64
+	pvfReadCacheDisabled            bool
+	pvfReadCacheErr                 error
 	guildPresenceCoalesceWindow     time.Duration
 	guildPresencePersistMinInterval time.Duration
+	guildSameChannelRosterPrime     bool
+	guildPresenceRosterPush         bool
 }
 
 func optionsFromConfig(cfg config.ServiceConfig) options {
@@ -787,6 +800,7 @@ func optionsFromConfig(cfg config.ServiceConfig) options {
 		packetLogEnabled:       envBool("DNFBRIDGE_PACKET_LOG", false),
 		goldDiagnosticCharID:   envInt("DNFBRIDGE_GOLD_DIAGNOSTIC_CHARACTER", 0),
 		mileageShopEnabled:     envBool("DNFBRIDGE_MILEAGE_SHOP_ENABLED", false),
+		bastetOrdealEnabled:    envBool("DNFBRIDGE_BASTET_ORDEAL_ENABLED", false),
 		packetLogPath:          envString("DNFBRIDGE_PACKET_LOG_PATH", "logs/packet_log.txt"),
 		accountID:              envString("DNFBRIDGE_ACCOUNT_ID", ""),
 		accountPrefix:          envString("DNFBRIDGE_ACCOUNT_PREFIX", defaultAccountPrefix),
@@ -883,10 +897,10 @@ func optionsFromConfig(cfg config.ServiceConfig) options {
 			envString(equipAppearanceTrailingEnv, ""),
 		),
 		// 强化直播（576 家族）的客户端回包档，见 upgrade_room.go。
-		// 默认 reference_drop = 与 86JP/A21/厂商 9.16 相同（不回包，只记具名事件）；
+		// 默认 native（完整原生强化直播协议）；可设 DNFBRIDGE_UPGRADE_ROOM_REPLY=reference_drop 回退关闭，
 		// echo_failure 是形状未证实的受控实验档。
 		upgradeRoomReplyMode: normalizeUpgradeRoomReplyMode(
-			envString(upgradeRoomReplyModeEnv, upgradeRoomReplyReferenceDrop),
+			envString(upgradeRoomReplyModeEnv, upgradeRoomReplyNative),
 		),
 		// 技能换装背包 / 「Buff 强化」换装栏（op1428）档，见 skill_switch_inventory.go。
 		// **默认 shape_guard = 修复档**：落库（幂等），并在下发前校验包体形状与客户端
@@ -934,17 +948,22 @@ func optionsFromConfig(cfg config.ServiceConfig) options {
 			envString(equipMode0RepositoryMemoEnv, equipMode0RepositoryMemoReuse),
 		),
 
-		accountAPIListen:        envString("DNFBRIDGE_ACCOUNT_API_LISTEN", defaultAccountAPIListen),
-		accountAPIDSN:           envString("DNFBRIDGE_ACCOUNT_API_DSN", ""),
-		accountAPITable:         envString("DNFBRIDGE_ACCOUNT_API_TABLE", defaultAccountAPITable),
-		accountAPIRegister:      envBool("DNFBRIDGE_ACCOUNT_API_ALLOW_REGISTER", true),
-		accountAPILoginToken:    envBool("DNFBRIDGE_ACCOUNT_API_LOGIN_TOKEN", true),
-		playerStrict:            envBool("DNFBRIDGE_PLAYER_STRICT", false),
-		gmEditProtection:        envBool("DNFBRIDGE_GM_EDIT_PROTECTION", false),
-		playerAdminSecret:       envString("DNFBRIDGE_PLAYER_ADMIN_SECRET", ""),
-		playerProxySecret:       envString("DNFBRIDGE_PLAYER_PROXY_SECRET", ""),
-		playerRegistrationLimit: envInt("DNFBRIDGE_PLAYER_REGISTRATION_LIMIT", 0),
-		playerMaxOnline:         envInt("DNFBRIDGE_PLAYER_MAX_ONLINE", 0),
+		fameWebBaseURL:           envString("DNFBRIDGE_FAME_WEB_BASE_URL", ""),
+		fameWebSecret:            envString("DNFBRIDGE_FAME_WEB_SECRET", ""),
+		webviewPublicListen:      envString("DNFBRIDGE_WEBVIEW_PUBLIC_LISTEN", ""),
+		accountAPIListen:         envString("DNFBRIDGE_ACCOUNT_API_LISTEN", defaultAccountAPIListen),
+		diagUDPEchoPort:          launcherUDPEchoPortFromEnv(),
+		diagUDPReservedAddresses: []string{cfg.Service.PublicAddr, cfg.Service.PrivateAddr, cfg.Admin.Listen},
+		accountAPIDSN:            envString("DNFBRIDGE_ACCOUNT_API_DSN", ""),
+		accountAPITable:          envString("DNFBRIDGE_ACCOUNT_API_TABLE", defaultAccountAPITable),
+		accountAPIRegister:       envBool("DNFBRIDGE_ACCOUNT_API_ALLOW_REGISTER", true),
+		accountAPILoginToken:     envBool("DNFBRIDGE_ACCOUNT_API_LOGIN_TOKEN", true),
+		playerStrict:             envBool("DNFBRIDGE_PLAYER_STRICT", false),
+		gmEditProtection:         envBool("DNFBRIDGE_GM_EDIT_PROTECTION", false),
+		playerAdminSecret:        envString("DNFBRIDGE_PLAYER_ADMIN_SECRET", ""),
+		playerProxySecret:        envString("DNFBRIDGE_PLAYER_PROXY_SECRET", ""),
+		playerRegistrationLimit:  envInt("DNFBRIDGE_PLAYER_REGISTRATION_LIMIT", 0),
+		playerMaxOnline:          envInt("DNFBRIDGE_PLAYER_MAX_ONLINE", 0),
 		// 握手顺序回退开关：置 1 才恢复"未绑定会话收主动端点成功包"的旧行为。
 		gameProactiveEndpointWhenUnbound: envBool("DNFBRIDGE_GAME_PROACTIVE_ENDPOINT_WHEN_UNBOUND", false),
 		patchDistDir:                     envString("DNFBRIDGE_PATCH_DIST_DIR", defaultPatchDistDir),
@@ -972,8 +991,15 @@ func optionsFromConfig(cfg config.ServiceConfig) options {
 		readVerboseDiagnosticsDisabled()
 	opts.partyUDPSocketBufferBytes, opts.partyUDPSocketBufferEnvRaw, opts.partyUDPSocketBufferEnvBad =
 		readPartyUDPSocketBufferBytes()
+	pvfCacheBudget := readPVFReadCacheBudget(opts.lowMemory)
+	opts.pvfTextCacheBytes = pvfCacheBudget.textBytes
+	opts.pvfChunkCacheBytes = pvfCacheBudget.chunkBytes
+	opts.pvfReadCacheDisabled = pvfCacheBudget.disabled
+	opts.pvfReadCacheErr = pvfCacheBudget.err
 	opts.guildPresenceCoalesceWindow = readGuildPresenceCoalesceWindow()
 	opts.guildPresencePersistMinInterval = readGuildPresencePersistMinInterval()
+	opts.guildSameChannelRosterPrime = readGuildSameChannelRosterPrime()
+	opts.guildPresenceRosterPush = readGuildPresenceRosterPush()
 	opts.partyPeerSelfEndpoint = readPartyPeerSelfEndpointMode(
 		envString(partyPeerSelfEndpointEnv, ""))
 	// CS op2 端口字节序（2026-09-25 本轮厂商实测配对）：**默认 be**（端口大端、同一结构里

@@ -10,6 +10,7 @@ import (
 	"longheng.io/server/internal/modules/dnf/dnfenum"
 	dnfproto "longheng.io/server/internal/modules/dnf/protocol"
 	dnfquest "longheng.io/server/internal/modules/dnf/quest"
+	dnfrepo "longheng.io/server/internal/modules/dnf/repository"
 )
 
 const currentSetQuestTriggerRequestBodySize = 6
@@ -170,6 +171,13 @@ func (s *Service) handleCurrentSetQuestTrigger(session *gameSession, body []byte
 			"error", catalogErr)
 	}
 	if catalog != nil {
+		// For play-only books the client handles event 0x27 locally, then
+		// sends the ordinary decrement (00 00), never a channel or an increment.
+		if catalog.IsStoryBookQuest(int64(request.QuestID)) && (request.TriggerType != 0 || request.IsIncrement) {
+			if def, ok := catalog.Find(int64(request.QuestID)); ok && def.Type == "[play only]" {
+				return s.sendGameUpperFailure(session, uint16(dnfenum.CmdPacketSetQuestTrigger), 22)
+			}
+		}
 		if catalog.IsWorldMapHuntQuest(int64(request.QuestID)) {
 			result, err := owner.Plan(ctx, dnfquest.NewTriggerCommand(alignedcmd.Request{AccountID: s.accountIDForSession(session), SelectedCharacterID: session.selectedCharacterID}, request))
 			if err != nil {
@@ -300,6 +308,42 @@ func (s *Service) handleCurrentSetQuestTrigger(session *gameSession, body []byte
 					session.suppressCurrentSetQuestTriggerReplay(replayKey)
 				}
 				return nil
+			}
+		}
+	}
+	if catalog != nil && !request.IsIncrement && repositories.Inventory != nil && catalog.IsSeekingRequirementQuest(int64(request.QuestID)) {
+		characterID := strconv.FormatUint(uint64(session.selectedCharacterID), 10)
+		if inventory, invFound, invErr := repositories.Inventory.Load(ctx, characterID); invErr == nil && invFound {
+			var characterPtr *dnfrepo.CharacterRecord
+			charOK := true
+			if repositories.Character != nil {
+				loadedCharacter, charFound, charErr := repositories.Character.Load(ctx, characterID)
+				if charErr != nil {
+					charOK = false
+				} else if charFound && loadedCharacter.CharacterID == characterID {
+					characterPtr = &loadedCharacter
+				}
+			}
+			var accountInventory dnfrepo.AccountInventoryRecord
+			accountID := s.accountIDForSession(session)
+			accOK := true
+			if repositories.AccountInventory != nil && accountID != "" {
+				loadedAccount, accFound, accErr := repositories.AccountInventory.Load(ctx, accountID)
+				if accErr != nil {
+					accOK = false
+				} else if accFound {
+					accountInventory = loadedAccount
+				}
+			}
+			if charOK && accOK {
+				if seeking, satisfied := catalog.HasRequiredSeekingState(int64(request.QuestID), characterPtr, inventory, accountInventory, s.gameplayNow().UTC()); seeking && !satisfied {
+					s.logGameEvent(session, "game-upper-set-quest-trigger-blocked",
+						"quest_id", request.QuestID,
+						"trigger_type", request.TriggerType,
+						"increment", request.IsIncrement,
+						"reason", "seeking_required_conditions_missing")
+					return s.sendGameUpperFailure(session, uint16(dnfenum.CmdPacketSetQuestTrigger), 22)
+				}
 			}
 		}
 	}

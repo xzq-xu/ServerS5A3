@@ -47,6 +47,19 @@ func (s *Service) handleUpperReturnSelectCharacter(session *gameSession, body []
 		return nil
 	}
 
+	// The ACK tears down the actor. Retire its displayed item effects while
+	// it still exists, even if the next selection uses another connection.
+	if items := session.experiencePotionEffects.upgradeItems; len(items) != 0 {
+		zeros := make(map[uint32]uint32, len(items))
+		for id := range items {
+			zeros[id] = 0
+		}
+		if err := s.sendGameUpperRawClass(session, currentExperiencePotionEffectMsgID, buildCurrentExperiencePotionEffects(zeros, nil), 0); err != nil {
+			return err
+		}
+		session.experiencePotionEffects.upgradeItems = nil
+	}
+
 	started := time.Now()
 	previousCharacterID, abandonedDungeon := s.resetGameSessionForCharacterSelect(session)
 	cleanup := time.Since(started)
@@ -71,6 +84,7 @@ func (s *Service) resetGameSessionForCharacterSelect(session *gameSession) (uint
 	guildClock := s.ensureGameplayTimeQueue()
 	s.closeCurrentPVPSession(session)
 	s.closeCurrentExpertJobStoreSession(session, true)
+	s.cleanupUpgradeRoomSession(session)
 	s.retireCurrentLukeSessionRun(session)
 	closed := time.Now()
 	s.detachRuntimePartySession(session, "return_select_character")
@@ -92,7 +106,7 @@ func (s *Service) resetGameSessionForCharacterSelect(session *gameSession) (uint
 			}
 		}
 		s.cancelCurrentDungeonCardAutoFlipLocked(session, runtime, "return_select_character")
-		session.dungeon.runtime = nil
+		setSessionDungeonRuntimeLocked(session, nil)
 		setCurrentAikenSupportTitleProjection(session, nil)
 		// 换角色前必须把成员名额从队伍实例里摘掉（selectedCharacterID 紧接着会被清零）。
 		s.releasePartyDungeonInstance(runtime, session.selectedCharacterID, "return_select_character")

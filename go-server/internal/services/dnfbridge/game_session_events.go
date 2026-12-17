@@ -14,9 +14,42 @@ import (
 )
 
 const (
-	gameSessionEventQueueSize = 512
-	gameSessionShutdownWait   = 2 * createWriteTimeout
+	gameSessionEventQueueSizeEnv = "DNFBRIDGE_EVENT_QUEUE_SIZE"
+	gameSessionEventQueueSize    = 512
+	gameSessionEventQueueMinSize = 32
+	gameSessionEventQueueMaxSize = 2048
+	gameSessionShutdownWait      = 2 * createWriteTimeout
 )
+
+func currentGameSessionEventQueueSizes() (eventCap, callbackCap int) {
+	queueSize := currentGameSessionEventQueueSize()
+	callbackQueueSize := queueSize
+	if strings.TrimSpace(os.Getenv(gameSessionEventQueueSizeEnv)) != "" {
+		callbackQueueSize = queueSize / 2
+		if callbackQueueSize < 32 {
+			callbackQueueSize = 32
+		}
+	}
+	return queueSize, callbackQueueSize
+}
+
+func currentGameSessionEventQueueSize() int {
+	raw := strings.TrimSpace(os.Getenv(gameSessionEventQueueSizeEnv))
+	if raw == "" {
+		return gameSessionEventQueueSize
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n <= 0 {
+		return gameSessionEventQueueSize
+	}
+	if n < gameSessionEventQueueMinSize {
+		return gameSessionEventQueueMinSize
+	}
+	if n > gameSessionEventQueueMaxSize {
+		return gameSessionEventQueueMaxSize
+	}
+	return n
+}
 
 // gameSessionEventSlowThresholdEnv 覆盖会话事件循环的慢事件告警阈值（毫秒）。
 //
@@ -79,7 +112,9 @@ func (s *Service) startGameSessionEvents(ctx context.Context, session *gameSessi
 	}
 	if session.characterGeneration == 0 {
 		session.characterGeneration = 1
+		session.visualCharacter.Store(1)
 	}
+	queueSize, callbackQueueSize := currentGameSessionEventQueueSizes()
 	events := &gameSessionEvents{}
 	events.loop = eventloop.New(
 		"dnf-game-session-"+session.connID,
@@ -142,8 +177,8 @@ func (s *Service) startGameSessionEvents(ctx context.Context, session *gameSessi
 			return eventloop.Result{Err: err}
 		}),
 		eventloop.Options{
-			QueueSize:         gameSessionEventQueueSize,
-			CallbackQueueSize: gameSessionEventQueueSize,
+			QueueSize:         queueSize,
+			CallbackQueueSize: callbackQueueSize,
 			CallbackTimeout:   gameSessionShutdownWait,
 			SlowThreshold:     currentGameSessionEventSlowThreshold(),
 			Logger:            s.logger,
@@ -156,7 +191,7 @@ func (s *Service) startGameSessionEvents(ctx context.Context, session *gameSessi
 	session.events = events
 	s.logGameEvent(session, "game-session-events-started",
 		"character_generation", session.characterGeneration,
-		"queue_size", gameSessionEventQueueSize)
+		"queue_size", queueSize)
 	return nil
 }
 
@@ -376,6 +411,7 @@ func advanceGameSessionCharacterGeneration(session *gameSession) uint64 {
 	if session.characterGeneration == 0 {
 		session.characterGeneration++
 	}
+	session.visualCharacter.Store(session.characterGeneration)
 	return session.characterGeneration
 }
 
